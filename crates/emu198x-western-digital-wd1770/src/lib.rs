@@ -363,16 +363,15 @@ impl Wd1770 {
         true
     }
 
-    /// Pulse the master-reset pin (`MR`). Low resets the controller and loads
-    /// `$03` into the command register; when it rises again the controller
-    /// runs that Restore (WD177x datasheet, `MR` pin description). The disks,
-    /// the selected drive and side, and the head's position are untouched:
-    /// they belong to the drives, not the chip. The BBC B+ drive latch pulses
-    /// `MR` this way.
+    /// Reset the controller and issue Restore ($03), as used by the BBC
+    /// B+ and Master drive latches. The mounted disks and drive and side
+    /// selection survive reset. Restore then moves the selected head.
     ///
-    /// [`master_reset`](Self::master_reset) is the other reading of the same
-    /// pin, with no Restore, which the Electron Plus 3 needs. The sources
-    /// disagree, so a host picks the one its own precedent supports.
+    /// The [WD177X-00 datasheet] specifies that a low MR pulse resets the
+    /// controller and initializes Status. Its release behavior, including
+    /// whether the chip issues Restore, needs hardware evidence.
+    ///
+    /// [WD177X-00 datasheet]: https://github.com/stevehill1981/198x/blob/main/reference/by-topic/fdc-wd177x/wd177x-datasheet.source.json
     pub fn reset(&mut self) {
         let disks = std::mem::take(&mut self.disks);
         let (drive, side, head_track) = (self.drive, self.side, self.head_track);
@@ -432,15 +431,11 @@ impl Wd1770 {
     /// `DRQ` fall. The track register, the head's position, the disks and the
     /// selected drive and side are untouched.
     ///
-    /// No Restore follows when `MR` rises again. That is MAME's reading:
-    /// `wd_fdc_device_base::mr_w` (src/devices/machine/wd_fdc.cpp at
-    /// 84981cc1) skips it for parts with motor control, the WD1770 among
-    /// them. The WD177x datasheet's `MR` pin description says a Restore runs,
-    /// and [`reset`](Self::reset) follows the datasheet; the Electron Plus 3
-    /// follows MAME, its only precedent, since no Plus 3 manual is in the
-    /// reference library. While `MR` is held low the chip ignores register
-    /// writes; a host that holds it low keeps that level itself, as the
-    /// Plus 3's drive latch does.
+    /// This operation clears the controller without scheduling Restore.
+    /// The Electron Plus 3 drive latch keeps track of the held-low level
+    /// and gates register writes. See [`reset`](Self::reset) for the model
+    /// that explicitly schedules Restore and the limit of the datasheet
+    /// evidence.
     pub fn master_reset(&mut self) {
         self.status = 0;
         self.sector = 1;
