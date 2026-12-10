@@ -371,7 +371,7 @@ impl Wd1770 {
     /// controller and initializes Status. Its release behavior, including
     /// whether the chip issues Restore, needs hardware evidence.
     ///
-    /// [WD177X-00 datasheet]: https://github.com/stevehill1981/198x/blob/main/reference/by-topic/fdc-wd177x/wd177x-datasheet.source.json
+    /// [WD177X-00 datasheet]: http://www.zimmers.net/anonftp/pub/cbm/documents/chipdata/wd177x/
     pub fn reset(&mut self) {
         let disks = std::mem::take(&mut self.disks);
         let (drive, side, head_track) = (self.drive, self.side, self.head_track);
