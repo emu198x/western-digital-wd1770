@@ -1,16 +1,154 @@
 # western-digital-wd1770
 
-The Western Digital WD1770 floppy disk controller and its WD177x/179x relatives.
+The Western Digital WD1770 floppy disk controller and its WD177x/179x
+relatives, as a Rust crate you can use on its own.
 
 | Crate | Registry |
 |---|---|
-| [`emu198x-western-digital-wd1770`](crates/emu198x-western-digital-wd1770) | [crates.io](https://crates.io/crates/emu198x-western-digital-wd1770) |
+| [`emu198x-western-digital-wd1770`](https://github.com/emu198x/western-digital-wd1770/tree/main/crates/emu198x-western-digital-wd1770) | [crates.io](https://crates.io/crates/emu198x-western-digital-wd1770) |
 
-Part of [Emu198x](https://github.com/emu198x/emu198x), a family of
-cycle-accurate retro-computing emulators. Used by the BBC Micro, the Acorn Electron Plus 3, the Atari ST, the Commodore 1571 and 1581 drives and the Tatung Einstein.
+Part of [Emu198x](https://emu198x.github.io/), a family of cycle-accurate
+retro-computing emulators. The BBC Micro, the Acorn Electron Plus 3, the
+Atari ST, the Commodore 1571 and 1581 drives and the Tatung Einstein use it.
 
-Each crate is versioned on its own and bumps only when it changes. Releases go
-through release-plz: merging its release pull request tags the crate and
-publishes it.
+## What it models
+
+The WD1770 is the single-chip member of the WD177x/179x family. It folds the
+data separator and write precompensation onto the die. The crate was written
+for the Tatung Einstein's built-in 3 inch drive, and its documentation says the
+same command set covers the WD1772, WD1793 and WD2797.
+
+The crate models the register interface and the command set at the level
+software observes:
+
+- **Type I:** Restore, Seek, Step, Step-In and Step-Out, with the track
+  register updated per the `u` bit and the Track-0 flag.
+- **Type II:** Read Sector and Write Sector, single and multi-sector.
+- **Type III:** Read Address, which returns the 6-byte ID field with a real
+  CRC-CCITT. Read Track and Write Track are accepted but are not modelled; see
+  Not modelled.
+- **Type IV:** Force Interrupt.
+- **Status register:** composed per command type, since the chip reuses the
+  same bits with different meanings for Type I and Type II or III.
+- **Pins:** `INTRQ` and `DRQ`.
+- **Disks:** up to four drives, each holding a flat, side-interleaved sector
+  image with its geometry. Write protection is per disk, and a disk reports
+  when a write has changed it.
+
+The machine steps the chip once per host cycle. It owns no bus and makes no
+callbacks: the machine reads and drives its pins between ticks.
+
+The crate models one controller. The source does not say where the WD177x and
+WD179x parts differ, and I have not checked. Which part a behaviour belongs to
+is not settled; see Uncertainties.
+
+## Using it
+
+```rust
+use emu198x_western_digital_wd1770::{Disk, Wd1770};
+
+let mut fdc = Wd1770::new();
+// 40 tracks, 1 side, 10 sectors of 512 bytes.
+fdc.insert_disk(0, Disk::new(vec![0; 40 * 10 * 512], 40, 1, 10, 512));
+fdc.write(0, 0x00); // command register: Restore
+for _ in 0..200 {
+    fdc.tick(); // one host cycle each
+}
+assert_eq!(fdc.head_track(), 0);
+let _status = fdc.read(0);
+```
+
+Registers are numbered 0 to 3: status or command, track, sector and data.
+
+The [API documentation](https://docs.rs/emu198x-western-digital-wd1770) is on
+docs.rs.
+
+## How it is checked
+
+The unit tests are in
+[`src/lib.rs`](https://github.com/emu198x/western-digital-wd1770/blob/main/crates/emu198x-western-digital-wd1770/src/lib.rs),
+in the `tests` module, which has no header. The crate's documentation says
+the command decode and status semantics were cross-checked against MAME's
+`wd_fdc.cpp` command table and its Einstein wiring. MAME is an
+implementation, not a measurement of hardware.
+
+| Area | Checked against |
+|---|---|
+| Restore, Seek, Step | The tests name no source |
+| Read Sector, multi-sector reads, Read Address | The tests name no source |
+| Write Sector round trip, write protection | The tests name no source |
+| Missing disk and missing sector | The tests name no source |
+| Force Interrupt, idle index pulse | The tests name no source |
+| Master reset, paced data transfer | The tests name no source |
+
+No test here compares the crate with a recording from a real controller.
+
+## Known accuracy bugs
+
+Every Emu198x chip shares one issue tracker, in the
+[emulator's repository](https://github.com/emu198x/emu198x/issues?q=is%3Aissue%20is%3Aopen%20label%3Achip%3Awestern-digital-wd1770),
+where this chip's issues carry the `chip:western-digital-wd1770` label. This
+list was last checked against it on 10 December 2026.
+
+No accuracy bug is confirmed. One open issue asks which of two models is right;
+it is under Uncertainties.
+
+## Uncertainties
+
+These are places where I don't know that the crate is right.
+
+- **Whether a Restore runs when the master reset line rises.** The crate has
+  two answers. `reset`, used by the BBC B+ and Master 128, pulses the line and
+  runs a Restore. `master_reset`, used by the Electron Plus 3, models the line
+  held low and runs none, following MAME's handling of parts with motor
+  control. Neither has been checked against the datasheet scan, and MAME alone
+  is not a hardware answer.
+  ([emu198x#2105](https://github.com/emu198x/emu198x/issues/2105))
+- **Raw MFM and lost-data behaviour.** The issue tracker lists the fidelity of
+  both as separate work that needs its own evidence, and says not to describe
+  all register and command timing as already faithful.
+  ([emu198x#276](https://github.com/emu198x/emu198x/issues/276))
+
+## Not modelled
+
+- **Bit-cell timing.** Timing is a relaxed cycle countdown. Each command
+  settles after a fixed number of host cycles, not off a real index or byte
+  rate. The once-per-revolution `INDEX` pulse is synthesised so that idle
+  polling sees a spinning drive. The source says this is enough to seek, read
+  and write a sector image, and not enough to reproduce copy protection that
+  times the bit stream. A host can pace the data phase with `set_byte_cycles`;
+  by default `DRQ` stays high while bytes remain.
+- **Lost data.** The source says `LOST DATA`, where the host fails to service
+  `DRQ` in time, is never raised.
+- **Some status bits.** CRC error, seek error, spin-up complete and the
+  deleted-data mark are in the register map but are never raised.
+- **Read Track and Write Track.** Both are accepted and complete cleanly. They
+  are not bit-cell modelled. The source calls Write Track against a flat image
+  a no-op, and says formatting is not needed there.
+
+## Reporting a difference from real hardware
+
+Open an issue on
+[emu198x/emu198x](https://github.com/emu198x/emu198x/issues/new/choose),
+whether you use this crate on its own or inside the emulator. This
+repository takes pull requests but not issues, so that every report is in
+one place and nobody has to know which chip is at fault before filing.
+
+The most useful reports name the machine and the controller part, include the
+program or register sequence, and say what real hardware does and how you
+know: a datasheet page, a recording, or a test disk.
+
+## Contributing
+
+See the [contributing guide](https://github.com/emu198x/.github/blob/main/CONTRIBUTING.md).
+A fix should cite the hardware source it follows and come with a test that
+fails without it.
+
+## Releases and licence
+
+The crate is versioned on its own and bumps only when it changes; see the
+[changelog](https://github.com/emu198x/western-digital-wd1770/blob/main/crates/emu198x-western-digital-wd1770/CHANGELOG.md).
+Releases go through release-plz: merging its release pull request tags the
+crate and publishes it.
 
 Licensed GPL-2.0-or-later.
