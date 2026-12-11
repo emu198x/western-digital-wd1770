@@ -4,7 +4,7 @@
 
 The Western Digital WD1770 floppy disk controller and its WD177x/179x relatives. It moved out of
 [emu198x/emu198x](https://github.com/emu198x/emu198x) with its history under that
-repository's [workspace-shape decision](https://github.com/emu198x/emu198x/blob/main/knowledge/decisions/workspace-shape.md),
+repository's [workspace-shape decision](https://github.com/emu198x/emu198x/blob/main/decisions/workspace-shape.md),
 and is published so machines and siblings take it from crates.io.
 
 ## Binding rules
@@ -17,7 +17,7 @@ DMA, interrupt ordering, held signal values and access side effects.
 Bus traits, callbacks, read/write methods and public pin fields are permitted
 when they preserve that behaviour. The blanket interface-shape ban was retired
 on 2026-10-28; see the
-[current bus-interface decision](https://github.com/emu198x/emu198x/blob/main/knowledge/decisions/cpu-bus-interface.md).
+[current bus-interface decision](https://github.com/emu198x/emu198x/blob/main/decisions/cpu-bus-interface.md).
 An interface shape alone neither proves accuracy nor justifies a rewrite.
 
 ## Working here
@@ -31,9 +31,11 @@ An interface shape alone neither proves accuracy nor justifies a rewrite.
   on `emu198x/emu198x` with this repository's `chip:` label, and a line under
   Uncertainties in the README that links it. Settled: the test that pins it,
   with the published source in its header; where sources disagree, a README
-  line saying which one the crate follows. Too long for either: a file in
-  `notes/`, linked from the README. A finding that changes how the emulator is
-  built is a decision, recorded in `emu198x/emu198x`'s `decisions/`.
+  line saying which one the crate follows. Too long for either: a page in
+  `docs/`, linked from the README. A rule that binds how this repository is
+  built goes in its own `RULES.md`, with the reasoning in the commit and pull
+  request; this repository adds no `decisions/` files. A rule that binds
+  several families is a decision in `emu198x/emu198x`'s `decisions/`.
 - Land work through pull requests, rebase-merged. Every commit subject and PR
   title is a conventional commit; `feat`, `fix`, `perf` and `revert` earn a release.
 - A change to the public API is a change for every machine that uses it. Say what
