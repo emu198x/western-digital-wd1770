@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.1...emu198x-western-digital-wd1770-v0.1.2) - 2026-12-24
+
+### Added
+
+- let a machine have the drive motor stop when idle
+
 ## [0.1.1]
 
 ### Added
