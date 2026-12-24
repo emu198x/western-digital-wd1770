@@ -31,6 +31,10 @@ software observes:
 - **Status register:** composed per command type, since the chip reuses the
   same bits with different meanings for Type I and Type II or III.
 - **Pins:** `INTRQ` and `DRQ`.
+- **Motor off:** a host can have the motor stop, and Motor On clear, after a
+  number of idle host cycles, with `set_motor_off_cycles`. The chip waits 9
+  revolutions (Western Digital WD177X-00 data sheet). The motor stays on by
+  default.
 - **Disks:** up to four drives, each holding a flat, side-interleaved sector
   image with its geometry. Write protection is per disk, and a disk reports
   when a write has changed it.
@@ -80,6 +84,7 @@ implementation, not a measurement of hardware.
 | Missing disk and missing sector | The tests name no source |
 | Force Interrupt, idle index pulse | The tests name no source |
 | Master reset, paced data transfer | The tests name no source |
+| Motor off when idle | Western Digital WD177X-00 data sheet |
 
 No test here compares the crate with a recording from a real controller.
 
@@ -111,6 +116,8 @@ These are places where I don't know that the crate is right.
 
 ## Not modelled
 
+- **Index pulses per drive.** The motor-off count assumes a selected drive. A
+  real chip counts index pulses, which stop when no drive is selected.
 - **Bit-cell timing.** Timing is a relaxed cycle countdown. Each command
   settles after a fixed number of host cycles, not off a real index or byte
   rate. The once-per-revolution `INDEX` pulse is synthesised so that idle

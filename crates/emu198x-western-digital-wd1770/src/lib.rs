@@ -283,8 +283,15 @@ pub struct Wd1770 {
     /// Sector being read/written for the data phase (for multi-sector advance).
     xfer_sector: u8,
 
-    // Idle index-pulse synthesis.
+    // Idle index-pulse synthesis. With a motor-off delay set, each command
+    // restarts this count, so it is also how long the chip has been idle.
     index_counter: u32,
+
+    /// Idle host cycles before the motor stops, as set by
+    /// [`set_motor_off_cycles`](Wd1770::set_motor_off_cycles). Not saved: the
+    /// host sets it again after a restore.
+    #[serde(skip)]
+    motor_off_cycles: u32,
 
     /// Host cycles between data bytes, as set by
     /// [`set_byte_cycles`](Wd1770::set_byte_cycles). Zero hands the next byte
@@ -315,6 +322,7 @@ impl Default for Wd1770 {
             pos: 0,
             xfer_sector: 1,
             index_counter: 0,
+            motor_off_cycles: 0,
             byte_cycles: 0,
             drq_countdown: 0,
         }
@@ -339,6 +347,20 @@ impl Wd1770 {
     /// second edge. Zero, the default, keeps `DRQ` high while bytes remain.
     pub fn set_byte_cycles(&mut self, cycles: u32) {
         self.byte_cycles = cycles;
+    }
+
+    /// Stop the motor after `cycles` idle host cycles: Motor On, status bit 7,
+    /// then clears and the index pulses stop until the next command. The chip
+    /// does this after 9 revolutions with no command (Western Digital WD177X-00
+    /// data sheet), which is 1.8 seconds at 300 RPM.
+    ///
+    /// The count assumes a drive stays selected. A real chip counts index
+    /// pulses, so with no drive selected its motor keeps running.
+    ///
+    /// Zero, the default, leaves the motor on. The setting is not saved, so set
+    /// it again after restoring a controller.
+    pub fn set_motor_off_cycles(&mut self, cycles: u32) {
+        self.motor_off_cycles = cycles;
     }
 
     /// Drop `DRQ` until the next byte arrives, when the data phase is paced.
@@ -381,6 +403,7 @@ impl Wd1770 {
             side,
             head_track,
             byte_cycles: self.byte_cycles,
+            motor_off_cycles: self.motor_off_cycles,
             ..Self::default()
         };
         self.command(0x03);
@@ -555,6 +578,10 @@ impl Wd1770 {
             return;
         }
 
+        if self.motor_off_cycles > 0 {
+            self.index_counter = 0;
+        }
+
         // Loading a command clears INTRQ.
         self.intrq = false;
         self.drq = false;
@@ -726,8 +753,10 @@ impl Wd1770 {
         self.buf.clear();
         self.pos = 0;
         self.multi = false;
-        // Settle to an idle Type-I status (Motor still on; Track-0 if applicable).
-        self.status = ST_MOTOR_ON;
+        // Settle to an idle Type-I status, with Track-0 if applicable. The
+        // command does not start a motor that has stopped.
+        let stopped = self.motor_off_cycles > 0 && self.status & ST_MOTOR_ON == 0;
+        self.status = if stopped { 0 } else { ST_MOTOR_ON };
         if self.head_track == 0 {
             self.status |= ST_TRACK0;
         }
@@ -835,6 +864,15 @@ impl Wd1770 {
         // Idle: synthesise the rotating INDEX pulse in the Type-I status. Only
         // while no data transfer is in flight (the bit doubles as DRQ).
         self.index_counter = self.index_counter.wrapping_add(1);
+        if self.motor_off_cycles > 0 {
+            if self.index_counter >= self.motor_off_cycles {
+                self.status &= !ST_MOTOR_ON;
+            }
+            if self.status & (ST_MOTOR_ON | ST_BUSY) == 0 {
+                self.status &= !ST_INDEX;
+                return;
+            }
+        }
         if self.status & ST_BUSY == 0 && !self.drq {
             if self.index_counter % INDEX_PERIOD < INDEX_WIDTH {
                 self.status |= ST_INDEX;
@@ -1275,6 +1313,36 @@ mod tests {
             "no Restore follows on a 1770"
         );
         assert_eq!(fdc.read(TRACK), 5);
+    }
+
+    #[test]
+    fn the_motor_stops_after_the_idle_delay_when_the_host_sets_one() {
+        const DELAY: u32 = INDEX_PERIOD * 3;
+        let motor_on = |fdc: &Wd1770| fdc.peek_status() & ST_MOTOR_ON != 0;
+        let mut fdc = Wd1770::new();
+        fdc.set_motor_off_cycles(DELAY);
+        for _ in 0..2 {
+            fdc.write(STATUS, 0x00); // Restore
+            for _ in 0..COMMAND_CYCLES + DELAY - 1 {
+                fdc.tick();
+                assert!(motor_on(&fdc), "still inside the delay");
+            }
+            fdc.tick();
+            assert!(!motor_on(&fdc), "stopped");
+            for _ in 0..INDEX_PERIOD {
+                fdc.tick();
+                assert_eq!(fdc.peek_status(), ST_TRACK0, "and no index pulses");
+            }
+            fdc.write(STATUS, 0xD0); // Force Interrupt
+            assert!(!motor_on(&fdc), "which does not start the motor");
+        }
+
+        let mut fdc = Wd1770::new();
+        fdc.write(STATUS, 0x00);
+        for _ in 0..DELAY * 2 {
+            fdc.tick();
+        }
+        assert!(motor_on(&fdc), "with no delay set the motor stays on");
     }
 
     #[test]
