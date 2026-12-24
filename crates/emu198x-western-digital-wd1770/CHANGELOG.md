@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.4...emu198x-western-digital-wd1770-v0.1.5) - 2026-12-24
+
+### Fixed
+
+- end a verify when the next sector header passes
+
 ## [0.1.4](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.3...emu198x-western-digital-wd1770-v0.1.4) - 2026-12-24
 
 ### Fixed
