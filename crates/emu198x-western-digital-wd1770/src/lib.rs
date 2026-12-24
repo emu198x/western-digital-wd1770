@@ -33,6 +33,10 @@
 //! image to seek/read/write correctly; it is not enough to reproduce
 //! copy-protection that times the bit stream.
 //!
+//! A host can ask for the data sheet's head and motor times with
+//! [`set_head_timing`](Wd1770::set_head_timing). Sector transfers then wait for
+//! the motor and the head too, but still not for the sector to come round.
+//!
 //! # Reference
 //!
 //! Command decode and status semantics cross-checked against MAME's
@@ -56,19 +60,19 @@ const ST_INDEX: u8 = 0x02; // Type I (idle): index pulse — same bit
 const ST_TRACK0: u8 = 0x04; // Type I: head over track 0
 const ST_RECORD_NOT_FOUND: u8 = 0x10; // Type II/III — same bit as seek error
 const ST_WRITE_PROTECT: u8 = 0x40;
+const ST_SPIN_UP: u8 = 0x20; // Type I: spin-up complete
 const ST_MOTOR_ON: u8 = 0x80; // WD1770 has no READY input; bit 7 is Motor On
 
 // The remaining status bits are part of the faithful register map but are never
 // raised by the relaxed timing model (a clean flat image has no CRC/seek
-// failures, the host never under-runs `DRQ`, and spin-up/deleted-data marks are
-// not synthesised). Kept named so the layout is complete and future work can
+// failures, the host never under-runs `DRQ`, and deleted-data marks are not
+// synthesised). Kept named so the layout is complete and future work can
 // raise them.
 #[allow(dead_code)]
 mod unmodelled_status {
     pub const ST_LOST_DATA: u8 = 0x04; // Type II/III: host failed to service DRQ
     pub const ST_CRC_ERROR: u8 = 0x08;
     pub const ST_SEEK_ERROR: u8 = 0x10; // Type I
-    pub const ST_SPIN_UP: u8 = 0x20; // Type I: spin-up complete
     pub const ST_RECORD_TYPE: u8 = 0x20; // Type II read: deleted-data mark
 }
 
@@ -249,6 +253,48 @@ enum Pending {
     WriteProtect,
 }
 
+/// How long the chip takes over the motor and the head, for
+/// [`Wd1770::set_head_timing`]. Figures are from Western Digital's *WD177X-00
+/// Floppy Disk Formatter/Controller* data sheet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HeadTiming {
+    /// Host cycles in a millisecond: 8,000 for a host ticking at 8 MHz.
+    cycles_per_ms: u32,
+    /// Milliseconds a step takes, by the command's `r1 r0` bits.
+    step_ms: [u32; 4],
+    /// Milliseconds the head takes to settle.
+    settle_ms: u32,
+}
+
+/// One turn of the disk at 300 RPM.
+const REVOLUTION_MS: u32 = 200;
+/// Turns the chip waits for a stopped motor to come up to speed.
+const SPIN_UP_REVOLUTIONS: u32 = 6;
+/// Turns the chip looks for a sector before it reports Record Not Found.
+const SEARCH_REVOLUTIONS: u32 = 5;
+
+impl HeadTiming {
+    /// The WD1770: steps of 6, 12, 20 or 30 ms, and 30 ms to settle.
+    #[must_use]
+    pub fn wd1770(cycles_per_ms: u32) -> Self {
+        Self {
+            cycles_per_ms,
+            step_ms: [6, 12, 20, 30],
+            settle_ms: 30,
+        }
+    }
+
+    /// The WD1772: steps of 6, 12, 2 or 3 ms, and 15 ms to settle.
+    #[must_use]
+    pub fn wd1772(cycles_per_ms: u32) -> Self {
+        Self {
+            cycles_per_ms,
+            step_ms: [6, 12, 2, 3],
+            settle_ms: 15,
+        }
+    }
+}
+
 /// Western Digital WD1770 floppy disk controller.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Wd1770 {
@@ -293,6 +339,16 @@ pub struct Wd1770 {
     #[serde(skip)]
     motor_off_cycles: u32,
 
+    /// Motor and head times, as set by
+    /// [`set_head_timing`](Wd1770::set_head_timing). Not saved, like the
+    /// motor-off delay.
+    #[serde(skip)]
+    head_timing: Option<HeadTiming>,
+    /// While a Type I command waits for the motor, the `busy_cycles` that will
+    /// be left once it is up to speed. Not saved.
+    #[serde(skip)]
+    spin_up_until: Option<u32>,
+
     /// Host cycles between data bytes, as set by
     /// [`set_byte_cycles`](Wd1770::set_byte_cycles). Zero hands the next byte
     /// over the moment the last is taken, which polling hosts are happy with.
@@ -323,6 +379,8 @@ impl Default for Wd1770 {
             xfer_sector: 1,
             index_counter: 0,
             motor_off_cycles: 0,
+            head_timing: None,
+            spin_up_until: None,
             byte_cycles: 0,
             drq_countdown: 0,
         }
@@ -361,6 +419,78 @@ impl Wd1770 {
     /// it again after restoring a controller.
     pub fn set_motor_off_cycles(&mut self, cycles: u32) {
         self.motor_off_cycles = cycles;
+    }
+
+    /// Make commands take the time a real drive does over the motor and head.
+    ///
+    /// - A command that finds the motor stopped waits six turns for it, unless
+    ///   its `h` bit says not to. The Type I status then shows Spin-up, bit 5.
+    /// - During that wait a Type I command gives way to another. The data sheet
+    ///   says only that a busy chip ignores commands, but the loader of
+    ///   Phalanx's *Overdrive* (Atari ST, 1989) depends on it: with the motor
+    ///   stopped it sends Restore, then Seek 0.1 ms later.
+    /// - Restore, Seek and Step take one step time for each track crossed.
+    /// - A Type I command with `V` set settles the head, then waits for a
+    ///   sector header to pass. That wait depends on where the disk is; this
+    ///   uses the longest, one sector's share of a turn. The check always
+    ///   passes, and without a disk it is skipped.
+    /// - A Type II or III command with `E` set settles the head first.
+    /// - A sector that is not on the track takes five turns to report. That
+    ///   includes the one after the last in a multiple-sector command, which
+    ///   leaves the host time to end the command with Force Interrupt.
+    ///
+    /// The registers and head take their new values when the command starts, so
+    /// a Force Interrupt part-way through a seek finds it complete.
+    ///
+    /// Without this, the default, every command settles after a short fixed
+    /// time. The setting is not saved, so set it again after restoring a
+    /// controller.
+    pub fn set_head_timing(&mut self, timing: HeadTiming) {
+        self.head_timing = Some(timing);
+    }
+
+    /// Host cycles before the command `cmd` finishes or starts moving data.
+    /// `motor_on` and `tracks`, how far the head has to go, are as the command
+    /// found them.
+    fn command_cycles(&self, cmd: u8, motor_on: bool, tracks: u8) -> u32 {
+        let Some(timing) = self.head_timing else {
+            return COMMAND_CYCLES;
+        };
+        let mut ms = 0;
+        if !motor_on && cmd & 0x08 == 0 {
+            ms += SPIN_UP_REVOLUTIONS * REVOLUTION_MS;
+        }
+        let settle = cmd & 0x04 != 0;
+        if settle {
+            ms += timing.settle_ms;
+        }
+        if cmd & 0x80 == 0 {
+            ms += u32::from(tracks) * timing.step_ms[usize::from(cmd & 0x03)];
+            if let Some(disk) = self.disks[self.drive].as_ref().filter(|_| settle) {
+                ms += REVOLUTION_MS / disk.sectors_per_track.max(1) as u32;
+            }
+        }
+        if self.pending == Pending::RecordNotFound {
+            ms += SEARCH_REVOLUTIONS * REVOLUTION_MS;
+        }
+        COMMAND_CYCLES + ms * timing.cycles_per_ms
+    }
+
+    /// With head timing set, a multiple-sector command that has passed the last
+    /// sector looks for `next` like any other, and ends in Record Not Found
+    /// unless the host stops it first with Force Interrupt. Returns whether it
+    /// is looking. Without head timing the command ends at once, cleanly.
+    fn search_past_last_sector(&mut self, next: u8) -> bool {
+        let Some(timing) = self.head_timing else {
+            return false;
+        };
+        self.xfer_sector = next;
+        self.sector = next;
+        self.drq = false;
+        self.status = ST_MOTOR_ON | ST_BUSY;
+        self.pending = Pending::RecordNotFound;
+        self.busy_cycles = SEARCH_REVOLUTIONS * REVOLUTION_MS * timing.cycles_per_ms;
+        true
     }
 
     /// Drop `DRQ` until the next byte arrives, when the data phase is paced.
@@ -404,6 +534,7 @@ impl Wd1770 {
             head_track,
             byte_cycles: self.byte_cycles,
             motor_off_cycles: self.motor_off_cycles,
+            head_timing: self.head_timing,
             ..Self::default()
         };
         self.command(0x03);
@@ -574,13 +705,26 @@ impl Wd1770 {
             self.force_interrupt(cmd);
             return;
         }
+        let mut spin_up_left = 0;
         if self.status & ST_BUSY != 0 {
-            return;
+            match self.spin_up_until {
+                Some(end) if cmd & 0x80 == 0 && self.busy_cycles > end => {
+                    spin_up_left = self.busy_cycles - end;
+                }
+                _ => return,
+            }
         }
 
         if self.motor_off_cycles > 0 {
             self.index_counter = 0;
         }
+
+        let motor_on = self.status & ST_MOTOR_ON != 0;
+        let tracks = match cmd & 0xF0 {
+            0x00 => self.head_track,
+            0x10 => self.head_track.abs_diff(self.data),
+            _ => 1,
+        };
 
         // Loading a command clears INTRQ.
         self.intrq = false;
@@ -602,6 +746,12 @@ impl Wd1770 {
             0xF0 => self.start_write_track(),
             _ => unreachable!(),
         }
+        let after_spin_up = self.command_cycles(cmd, true, tracks);
+        if !motor_on {
+            spin_up_left = self.command_cycles(cmd, false, tracks) - after_spin_up;
+        }
+        self.busy_cycles = after_spin_up + spin_up_left;
+        self.spin_up_until = (spin_up_left > 0 && cmd & 0x80 == 0).then_some(after_spin_up);
     }
 
     // -- Type I: head movement --
@@ -757,6 +907,9 @@ impl Wd1770 {
         // command does not start a motor that has stopped.
         let stopped = self.motor_off_cycles > 0 && self.status & ST_MOTOR_ON == 0;
         self.status = if stopped { 0 } else { ST_MOTOR_ON };
+        if !stopped && self.head_timing.is_some() {
+            self.status |= ST_SPIN_UP;
+        }
         if self.head_track == 0 {
             self.status |= ST_TRACK0;
         }
@@ -794,6 +947,9 @@ impl Wd1770 {
                 self.pending = Pending::Read;
                 return;
             }
+            if self.search_past_last_sector(next) {
+                return;
+            }
         }
         self.status = ST_MOTOR_ON;
         self.pending = Pending::TypeI;
@@ -824,6 +980,9 @@ impl Wd1770 {
                 self.busy_cycles = COMMAND_CYCLES;
                 self.status = ST_MOTOR_ON | ST_BUSY;
                 self.pending = Pending::Write;
+                return;
+            }
+            if self.search_past_last_sector(next) {
                 return;
             }
         }
@@ -866,7 +1025,7 @@ impl Wd1770 {
         self.index_counter = self.index_counter.wrapping_add(1);
         if self.motor_off_cycles > 0 {
             if self.index_counter >= self.motor_off_cycles {
-                self.status &= !ST_MOTOR_ON;
+                self.status &= !(ST_MOTOR_ON | ST_SPIN_UP);
             }
             if self.status & (ST_MOTOR_ON | ST_BUSY) == 0 {
                 self.status &= !ST_INDEX;
@@ -887,6 +1046,9 @@ impl Wd1770 {
         match self.pending {
             Pending::TypeI => {
                 self.status = ST_MOTOR_ON;
+                if self.head_timing.is_some() {
+                    self.status |= ST_SPIN_UP;
+                }
                 if self.head_track == 0 {
                     self.status |= ST_TRACK0;
                 }
@@ -1350,5 +1512,136 @@ mod tests {
         let disk = test_disk().write_protected(true);
         assert_eq!((disk.tracks(), disk.sides()), (40, 1));
         assert!(disk.is_write_protected());
+    }
+
+    /// Host cycles until a command raises INTRQ.
+    fn cycles_to_intrq(fdc: &mut Wd1770, command: u8) -> u32 {
+        fdc.write(STATUS, command);
+        (1..100_000_000)
+            .find(|_| {
+                fdc.tick();
+                fdc.intrq()
+            })
+            .expect("the command finishes")
+    }
+
+    /// Step, settling and spin-up times from Western Digital's WD177X-00 data
+    /// sheet: steps of 6, 12, 2 and 3 ms on the WD1772 and 6, 12, 20 and 30 on
+    /// the WD1770, 15 or 30 ms to settle, and six turns to start the motor.
+    #[test]
+    fn head_timing_follows_the_data_sheet() {
+        const MS: u32 = 1_000;
+        let wd1772 = (HeadTiming::wd1772(MS), [6, 12, 2, 3], 15);
+        let wd1770 = (HeadTiming::wd1770(MS), [6, 12, 20, 30], 30);
+        for (timing, steps, settle_ms) in [wd1772, wd1770] {
+            let mut fdc = Wd1770::new();
+            fdc.set_head_timing(timing);
+            fdc.set_motor_off_cycles(1_800 * MS);
+            let ms = |cycles: u32| (cycles - COMMAND_CYCLES) / MS;
+            assert_eq!(ms(cycles_to_intrq(&mut fdc, 0x00)), 1_200, "spin-up");
+            assert_eq!(
+                fdc.read(STATUS) & !ST_INDEX,
+                0xA4,
+                "motor, spun up, track 0"
+            );
+            for (rate, step_ms) in (0..4).zip(steps) {
+                fdc.write(DATA, 10);
+                assert_eq!(ms(cycles_to_intrq(&mut fdc, 0x10 | rate)), 10 * step_ms);
+                assert_eq!(ms(cycles_to_intrq(&mut fdc, 0x40 | rate)), step_ms, "step");
+                assert_eq!(ms(cycles_to_intrq(&mut fdc, rate)), 11 * step_ms, "restore");
+            }
+            assert_eq!(ms(cycles_to_intrq(&mut fdc, 0x04)), settle_ms, "no disk");
+            fdc.insert_disk(0, test_disk());
+            let header_ms = 200 / test_disk().sectors_per_track() as u32;
+            assert_eq!(ms(cycles_to_intrq(&mut fdc, 0x04)), settle_ms + header_ms);
+
+            for _ in 0..1_801 * MS {
+                fdc.tick();
+            }
+            assert_eq!(fdc.peek_status(), ST_TRACK0, "the motor has stopped");
+            assert_eq!(
+                ms(cycles_to_intrq(&mut fdc, 0x08)),
+                0,
+                "h skips the spin-up"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sector_read_waits_for_the_motor_and_the_head() {
+        const MS: u32 = 1_000;
+        let mut fdc = Wd1770::new();
+        fdc.set_head_timing(HeadTiming::wd1772(MS));
+        fdc.insert_disk(0, test_disk());
+        fdc.write(SECTOR, 1);
+        fdc.write(STATUS, 0x84);
+        let cycles = (1..10_000_000)
+            .find(|_| {
+                fdc.tick();
+                fdc.drq()
+            })
+            .expect("data arrives");
+        assert_eq!((cycles - COMMAND_CYCLES) / MS, 1_200 + 15);
+    }
+
+    /// The data sheet's example: told to read sector 27 of a 26-sector track,
+    /// the chip searches for five turns, then sets Record Not Found.
+    #[test]
+    fn a_multiple_sector_read_searches_five_turns_past_the_last_sector() {
+        const MS: u32 = 1_000;
+        let mut fdc = Wd1770::new();
+        fdc.set_head_timing(HeadTiming::wd1772(MS));
+        fdc.insert_disk(0, test_disk());
+        let last = test_disk().sectors_per_track() as u8;
+        let read_last = |fdc: &mut Wd1770| {
+            fdc.write(SECTOR, last);
+            fdc.write(STATUS, 0x98);
+            while !fdc.drq() {
+                fdc.tick();
+            }
+            for _ in 0..test_disk().sector_size() {
+                fdc.read(DATA);
+            }
+            assert_eq!(fdc.peek_status() & ST_BUSY, ST_BUSY, "still looking");
+            assert!(!fdc.intrq());
+        };
+        read_last(&mut fdc);
+        fdc.write(STATUS, 0xD0);
+        assert_eq!(fdc.read(STATUS) & (ST_BUSY | ST_RECORD_NOT_FOUND), 0);
+
+        read_last(&mut fdc);
+        let turns = (1..10_000_000).find(|_| {
+            fdc.tick();
+            fdc.intrq()
+        });
+        assert_eq!(turns, Some(5 * 200 * MS));
+        assert_eq!(fdc.read(SECTOR), last + 1);
+        assert_eq!(fdc.read(STATUS), ST_MOTOR_ON | ST_RECORD_NOT_FOUND);
+    }
+
+    /// *Overdrive* (Phalanx, 1989) sends Restore with the motor stopped, then
+    /// Seek 0.1 ms later, and reads from the track it asked for.
+    #[test]
+    fn a_seek_replaces_a_restore_that_is_waiting_for_the_motor() {
+        const MS: u32 = 1_000;
+        let mut fdc = Wd1770::new();
+        fdc.set_head_timing(HeadTiming::wd1772(MS));
+        fdc.write(STATUS, 0x01);
+        for _ in 0..100 {
+            fdc.tick();
+        }
+        fdc.write(DATA, 3);
+        fdc.write(STATUS, 0x80); // Not a head movement, so ignored.
+        let cycles = 100 + cycles_to_intrq(&mut fdc, 0x13);
+        assert_eq!((cycles - COMMAND_CYCLES) / MS, 1_200 + 3 * 3);
+        assert_eq!((fdc.head_track(), fdc.track_register()), (3, 3));
+
+        // Once the head is moving, a busy chip ignores commands.
+        fdc.write(DATA, 40);
+        fdc.write(STATUS, 0x13);
+        fdc.tick();
+        fdc.write(STATUS, 0x03);
+        settle(&mut fdc);
+        assert_eq!(fdc.head_track(), 40);
     }
 }
