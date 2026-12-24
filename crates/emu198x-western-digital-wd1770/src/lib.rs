@@ -273,7 +273,18 @@ const SPIN_UP_REVOLUTIONS: u32 = 6;
 /// Turns the chip looks for a sector before it reports Record Not Found.
 const SEARCH_REVOLUTIONS: u32 = 5;
 
+/// Bytes that pass between the start of a sector's header and its data: the ID
+/// field (10), and the gap, sync and data address mark after it (38).
+const HEADER_BYTES: u32 = 48;
+/// Microseconds a double-density byte takes to pass.
+const BYTE_US: u32 = 32;
+
 impl HeadTiming {
+    /// Host cycles a sector's header takes to pass.
+    fn header_cycles(self) -> u32 {
+        self.cycles_per_ms * (HEADER_BYTES * BYTE_US) / 1000
+    }
+
     /// The WD1770: steps of 6, 12, 20 or 30 ms, and 30 ms to settle.
     #[must_use]
     pub fn wd1770(cycles_per_ms: u32) -> Self {
@@ -435,6 +446,8 @@ impl Wd1770 {
     ///   uses the longest, one sector's share of a turn. The check always
     ///   passes, and without a disk it is skipped.
     /// - A Type II or III command with `E` set settles the head first.
+    /// - A sector's data follows its header, 1.5 ms after the search starts at
+    ///   the soonest. The wait for the header to come round is not modelled.
     /// - A sector that is not on the track takes five turns to report. That
     ///   includes the one after the last in a multiple-sector command, which
     ///   leaves the host time to end the command with Force Interrupt.
@@ -473,7 +486,17 @@ impl Wd1770 {
         if self.pending == Pending::RecordNotFound {
             ms += SEARCH_REVOLUTIONS * REVOLUTION_MS;
         }
-        COMMAND_CYCLES + ms * timing.cycles_per_ms
+        let header = if matches!(cmd & 0xE0, 0x80 | 0xA0) {
+            timing.header_cycles()
+        } else {
+            0
+        };
+        COMMAND_CYCLES + ms * timing.cycles_per_ms + header
+    }
+
+    /// Host cycles before a multiple-sector command moves its next sector.
+    fn next_sector_cycles(&self) -> u32 {
+        COMMAND_CYCLES + self.head_timing.map_or(0, HeadTiming::header_cycles)
     }
 
     /// With head timing set, a multiple-sector command that has passed the last
@@ -669,7 +692,7 @@ impl Wd1770 {
     }
 
     fn read_data(&mut self) -> u8 {
-        if self.pending == Pending::Read && self.pos < self.buf.len() {
+        if self.pending == Pending::Read && self.drq && self.pos < self.buf.len() {
             self.data = self.buf[self.pos];
             self.pos += 1;
             if self.pos < self.buf.len() {
@@ -942,7 +965,7 @@ impl Wd1770 {
                 self.buf = bytes;
                 self.pos = 0;
                 // Re-enter the data phase: keep BUSY, DRQ re-raised by tick.
-                self.busy_cycles = COMMAND_CYCLES;
+                self.busy_cycles = self.next_sector_cycles();
                 self.status = ST_MOTOR_ON | ST_BUSY;
                 self.pending = Pending::Read;
                 return;
@@ -977,7 +1000,7 @@ impl Wd1770 {
                 self.sector = next;
                 self.buf.iter_mut().for_each(|b| *b = 0);
                 self.pos = 0;
-                self.busy_cycles = COMMAND_CYCLES;
+                self.busy_cycles = self.next_sector_cycles();
                 self.status = ST_MOTOR_ON | ST_BUSY;
                 self.pending = Pending::Write;
                 return;
@@ -1581,7 +1604,8 @@ mod tests {
                 fdc.drq()
             })
             .expect("data arrives");
-        assert_eq!((cycles - COMMAND_CYCLES) / MS, 1_200 + 15);
+        // The sector's 48 bytes of header and gap pass at 32 µs each.
+        assert_eq!(cycles - COMMAND_CYCLES, (1_200 + 15) * MS + 48 * 32);
     }
 
     /// The data sheet's example: told to read sector 27 of a 26-sector track,
@@ -1643,5 +1667,23 @@ mod tests {
         fdc.write(STATUS, 0x03);
         settle(&mut fdc);
         assert_eq!(fdc.head_track(), 40);
+    }
+
+    /// A 68000's `clr.w` reads the data register before it writes it. *Froggies
+    /// Over the Fence* (Atari ST, 1993) does that while its read is still
+    /// looking for the sector, and must not lose a byte.
+    #[test]
+    fn reading_the_data_register_early_takes_no_byte() {
+        let mut fdc = Wd1770::new();
+        fdc.insert_disk(0, test_disk());
+        fdc.write(DATA, 0x5A);
+        fdc.write(SECTOR, 1);
+        fdc.write(STATUS, 0x80);
+        assert_eq!(fdc.read(DATA), 0x5A, "the register keeps its value");
+        while !fdc.drq() {
+            fdc.tick();
+        }
+        let start = [fdc.read(DATA), fdc.read(DATA), fdc.read(DATA)];
+        assert_eq!(start, [0, 1, 0xAA], "track, sector and marker");
     }
 }
