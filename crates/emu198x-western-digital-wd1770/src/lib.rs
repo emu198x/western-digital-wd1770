@@ -280,6 +280,11 @@ const HEADER_BYTES: u32 = 48;
 const BYTE_US: u32 = 32;
 
 impl HeadTiming {
+    /// Host cycles in a turn of the disk.
+    fn revolution_cycles(self) -> u32 {
+        REVOLUTION_MS * self.cycles_per_ms
+    }
+
     /// Host cycles a sector's header takes to pass.
     fn header_cycles(self) -> u32 {
         self.cycles_per_ms * (HEADER_BYTES * BYTE_US) / 1000
@@ -359,6 +364,10 @@ pub struct Wd1770 {
     /// be left once it is up to speed. Not saved.
     #[serde(skip)]
     spin_up_until: Option<u32>,
+    /// With head timing set, host cycles since the disk's index hole last
+    /// passed. Not saved.
+    #[serde(skip)]
+    disk_position: u32,
 
     /// Host cycles between data bytes, as set by
     /// [`set_byte_cycles`](Wd1770::set_byte_cycles). Zero hands the next byte
@@ -392,6 +401,7 @@ impl Default for Wd1770 {
             motor_off_cycles: 0,
             head_timing: None,
             spin_up_until: None,
+            disk_position: 0,
             byte_cycles: 0,
             drq_countdown: 0,
         }
@@ -442,9 +452,10 @@ impl Wd1770 {
     ///   stopped it sends Restore, then Seek 0.1 ms later.
     /// - Restore, Seek and Step take one step time for each track crossed.
     /// - A Type I command with `V` set settles the head, then waits for a
-    ///   sector header to pass. That wait depends on where the disk is; this
-    ///   uses the longest, one sector's share of a turn. The check always
-    ///   passes, and without a disk it is skipped.
+    ///   sector header to pass. The headers are spread evenly round the disk,
+    ///   which turns all the time; [`set_disk_position`](Self::set_disk_position)
+    ///   says where it is. The check always passes, and without a disk it is
+    ///   skipped.
     /// - A Type II or III command with `E` set settles the head first.
     /// - A sector's data follows its header, 1.5 ms after the search starts at
     ///   the soonest. The wait for the header to come round is not modelled.
@@ -462,10 +473,19 @@ impl Wd1770 {
         self.head_timing = Some(timing);
     }
 
+    /// Put the disk where it is after turning for `cycles` host cycles. The
+    /// position is not saved. A host that wants a restored machine to carry on
+    /// exactly passes the cycles it has run since power-on.
+    pub fn set_disk_position(&mut self, cycles: u64) {
+        if let Some(timing) = self.head_timing {
+            self.disk_position = (cycles % u64::from(timing.revolution_cycles())) as u32;
+        }
+    }
+
     /// Host cycles before the command `cmd` finishes or starts moving data.
     /// `motor_on` and `tracks`, how far the head has to go, are as the command
-    /// found them.
-    fn command_cycles(&self, cmd: u8, motor_on: bool, tracks: u8) -> u32 {
+    /// found them. `held` is how long an earlier command's spin-up holds it.
+    fn command_cycles(&self, cmd: u8, motor_on: bool, tracks: u8, held: u32) -> u32 {
         let Some(timing) = self.head_timing else {
             return COMMAND_CYCLES;
         };
@@ -480,7 +500,15 @@ impl Wd1770 {
         if cmd & 0x80 == 0 {
             ms += u32::from(tracks) * timing.step_ms[usize::from(cmd & 0x03)];
             if let Some(disk) = self.disks[self.drive].as_ref().filter(|_| settle) {
-                ms += REVOLUTION_MS / disk.sectors_per_track.max(1) as u32;
+                let head_ready = COMMAND_CYCLES + ms * timing.cycles_per_ms;
+                let turn = timing.revolution_cycles();
+                let sectors = disk.sectors_per_track.max(1) as u32;
+                let spacing = turn / sectors;
+                let position = (self.disk_position + held + head_ready) % turn;
+                let next = position / spacing + 1;
+                // The first header comes round again after the last one.
+                let header = if next < sectors { next * spacing } else { turn };
+                return head_ready + header - position;
             }
         }
         if self.pending == Pending::RecordNotFound {
@@ -769,9 +797,10 @@ impl Wd1770 {
             0xF0 => self.start_write_track(),
             _ => unreachable!(),
         }
-        let after_spin_up = self.command_cycles(cmd, true, tracks);
+        // Spin-up is a whole number of turns, so it leaves the disk in place.
+        let after_spin_up = self.command_cycles(cmd, true, tracks, spin_up_left);
         if !motor_on {
-            spin_up_left = self.command_cycles(cmd, false, tracks) - after_spin_up;
+            spin_up_left = self.command_cycles(cmd, false, tracks, 0) - after_spin_up;
         }
         self.busy_cycles = after_spin_up + spin_up_left;
         self.spin_up_until = (spin_up_left > 0 && cmd & 0x80 == 0).then_some(after_spin_up);
@@ -1019,6 +1048,9 @@ impl Wd1770 {
     /// Advance one host cycle. Counts down the active command and synthesises
     /// the idle index pulse.
     pub fn tick(&mut self) {
+        if let Some(timing) = self.head_timing {
+            self.disk_position = (self.disk_position + 1) % timing.revolution_cycles();
+        }
         if self.drq_countdown > 0 {
             self.drq_countdown -= 1;
             if self.drq_countdown == 0 {
@@ -1575,8 +1607,6 @@ mod tests {
             }
             assert_eq!(ms(cycles_to_intrq(&mut fdc, 0x04)), settle_ms, "no disk");
             fdc.insert_disk(0, test_disk());
-            let header_ms = 200 / test_disk().sectors_per_track() as u32;
-            assert_eq!(ms(cycles_to_intrq(&mut fdc, 0x04)), settle_ms + header_ms);
 
             for _ in 0..1_801 * MS {
                 fdc.tick();
@@ -1587,6 +1617,42 @@ mod tests {
                 0,
                 "h skips the spin-up"
             );
+        }
+    }
+
+    /// *Strider* (Atari ST, 1989) seeks with `V` set and waits for INTRQ, while
+    /// TOS reads Status once a frame and clears it. If every seek took the same
+    /// time, INTRQ could fall just before that read every time.
+    #[test]
+    fn a_verify_ends_as_the_next_sector_header_passes() {
+        const MS: u32 = 1_000;
+        let spacing = 200 * MS / test_disk().sectors_per_track() as u32;
+        let at_header = |cycles: u32| (cycles % (200 * MS)).is_multiple_of(spacing);
+        let ready = COMMAND_CYCLES + 15 * MS;
+        for start in [0, 1, 7_000, spacing - 1, spacing + 9, 199 * MS] {
+            let mut fdc = Wd1770::new();
+            fdc.set_head_timing(HeadTiming::wd1772(MS));
+            fdc.insert_disk(0, test_disk());
+            fdc.set_disk_position(u64::from(start) + 3 * 200 * u64::from(MS));
+            // The motor is stopped first, then running, then a spin-up that
+            // started for another command is still going.
+            let first = cycles_to_intrq(&mut fdc, 0x04);
+            assert!((1..=spacing).contains(&(first - 1_200 * MS - ready)));
+            assert!(at_header(start + first), "from {start}");
+            let second = cycles_to_intrq(&mut fdc, 0x04);
+            assert!((1..=spacing).contains(&(second - ready)));
+            assert!(at_header(start + first + second), "from {start}");
+
+            let mut fdc = Wd1770::new();
+            fdc.set_head_timing(HeadTiming::wd1772(MS));
+            fdc.insert_disk(0, test_disk());
+            fdc.set_disk_position(u64::from(start));
+            fdc.write(STATUS, 0x04);
+            for _ in 0..123 {
+                fdc.tick();
+            }
+            let replaced = 123 + cycles_to_intrq(&mut fdc, 0x04);
+            assert!(at_header(start + replaced), "from {start}");
         }
     }
 
