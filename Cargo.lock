@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "emu198x-western-digital-wd1770"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
 ]
