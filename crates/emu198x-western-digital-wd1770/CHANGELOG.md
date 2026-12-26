@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.5...emu198x-western-digital-wd1770-v0.1.6) - 2026-12-26
+
+### Added
+
+- format disks with Write Track
+
 ## [0.1.5](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.4...emu198x-western-digital-wd1770-v0.1.5) - 2026-12-24
 
 ### Fixed
