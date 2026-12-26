@@ -25,8 +25,8 @@ software observes:
   register updated per the `u` bit and the Track-0 flag.
 - **Type II:** Read Sector and Write Sector, single and multi-sector.
 - **Type III:** Read Address, which returns the 6-byte ID field with a real
-  CRC-CCITT. Read Track and Write Track are accepted but are not modelled; see
-  Not modelled.
+  CRC-CCITT, and Write Track, which formats a track in single or double density.
+  Read Track is accepted but is not modelled; see Not modelled.
 - **Type IV:** Force Interrupt.
 - **Status register:** composed per command type, since the chip reuses the
   same bits with different meanings for Type I and Type II or III.
@@ -81,6 +81,7 @@ implementation, not a measurement of hardware.
 | Restore, Seek, Step | The tests name no source |
 | Read Sector, multi-sector reads, Read Address | The tests name no source |
 | Write Sector round trip, write protection | The tests name no source |
+| Write Track | Special bytes and layout: Western Digital WD177X-00 data sheet |
 | Missing disk and missing sector | The tests name no source |
 | Force Interrupt, idle index pulse | The tests name no source |
 | Master reset, paced data transfer | The tests name no source |
@@ -125,13 +126,14 @@ These are places where I don't know that the crate is right.
   and write a sector image, and not enough to reproduce copy protection that
   times the bit stream. A host can pace the data phase with `set_byte_cycles`;
   by default `DRQ` stays high while bytes remain.
-- **Lost data.** The source says `LOST DATA`, where the host fails to service
-  `DRQ` in time, is never raised.
+- **Lost data.** `LOST DATA`, where the host fails to service `DRQ` in time, is
+  raised only when the host stops part-way through Write Track.
 - **Some status bits.** CRC error, seek error, spin-up complete and the
   deleted-data mark are in the register map but are never raised.
-- **Read Track and Write Track.** Both are accepted and complete cleanly. They
-  are not bit-cell modelled. The source calls Write Track against a flat image
-  a no-op, and says formatting is not needed there.
+- **Read Track.** It is accepted and completes cleanly, but returns nothing.
+- **Formats the image can't hold.** Write Track stores only sectors that fit the
+  image's geometry. Sectors it doesn't lay out again stay as they were, where a
+  real disk would lose them. It doesn't wait for the index hole.
 
 ## Reporting a difference from real hardware
 

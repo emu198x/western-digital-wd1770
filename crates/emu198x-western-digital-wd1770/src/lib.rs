@@ -13,10 +13,9 @@
 //! - **Type I** — Restore, Seek, Step, Step-In, Step-Out (track-register update
 //!   per the `u` bit; Track-0 flag).
 //! - **Type II** — Read Sector, Write Sector (single and multi-sector `m`).
-//! - **Type III** — Read Address (the 6-byte ID field, with a real CRC-CCITT),
-//!   Read Track, Write Track (the last two are accepted and complete cleanly but
-//!   are not bit-cell modelled — they exist for formatting, which a flat sector
-//!   image has no use for).
+//! - **Type III** — Read Address (the 6-byte ID field, with a real CRC-CCITT)
+//!   and Write Track, which formats a track. Read Track is accepted and completes
+//!   cleanly, but returns nothing.
 //! - **Type IV** — Force Interrupt.
 //!
 //! Status-register semantics are composed per command type (the WD177x reuses
@@ -36,6 +35,19 @@
 //! A host can ask for the data sheet's head and motor times with
 //! [`set_head_timing`](Wd1770::set_head_timing). Sector transfers then wait for
 //! the motor and the head too, but still not for the sector to come round.
+//!
+//! # Formatting
+//!
+//! Write Track takes a turn of the disk's worth of bytes: 6,250 in double density
+//! or 3,125 in single. It then stores the sectors laid out in them. The image's
+//! geometry is fixed, so a sector goes in only if its number and size fit, and its
+//! header gives the track the head is on. The header's side isn't checked. Sectors
+//! already on the track and not laid out again stay as they were, where a real
+//! disk would lose them.
+//!
+//! The chip here doesn't wait for the index hole before it starts. If the host
+//! stops sending, the command ends after a turn with Lost Data. A real chip writes
+//! zeros instead of each late byte, and stops at the hole.
 //!
 //! # Reference
 //!
@@ -58,6 +70,7 @@ const ST_BUSY: u8 = 0x01;
 const ST_DRQ: u8 = 0x02; // Type II/III: data request
 const ST_INDEX: u8 = 0x02; // Type I (idle): index pulse — same bit
 const ST_TRACK0: u8 = 0x04; // Type I: head over track 0
+const ST_LOST_DATA: u8 = 0x04; // Type III: the host stopped sending a track
 const ST_RECORD_NOT_FOUND: u8 = 0x10; // Type II/III — same bit as seek error
 const ST_WRITE_PROTECT: u8 = 0x40;
 const ST_SPIN_UP: u8 = 0x20; // Type I: spin-up complete
@@ -65,12 +78,10 @@ const ST_MOTOR_ON: u8 = 0x80; // WD1770 has no READY input; bit 7 is Motor On
 
 // The remaining status bits are part of the faithful register map but are never
 // raised by the relaxed timing model (a clean flat image has no CRC/seek
-// failures, the host never under-runs `DRQ`, and deleted-data marks are not
-// synthesised). Kept named so the layout is complete and future work can
+// failures, and deleted-data marks are not synthesised). Kept named so the layout is complete and future work can
 // raise them.
 #[allow(dead_code)]
 mod unmodelled_status {
-    pub const ST_LOST_DATA: u8 = 0x04; // Type II/III: host failed to service DRQ
     pub const ST_CRC_ERROR: u8 = 0x08;
     pub const ST_SEEK_ERROR: u8 = 0x10; // Type I
     pub const ST_RECORD_TYPE: u8 = 0x20; // Type II read: deleted-data mark
@@ -80,6 +91,10 @@ mod unmodelled_status {
 /// depends on the step rate and disk rotation; this is a fixed budget chosen so
 /// polling software sees `BUSY` assert and clear.
 const COMMAND_CYCLES: u32 = 64;
+
+/// Bytes that pass in one turn of the disk in double density: 200 ms at 32 µs each.
+/// Single density has half as many.
+const TRACK_BYTES: usize = 6250;
 
 /// Free-running period of the synthesised index pulse, in host cycles, and the
 /// width of the asserted window. The Einstein MOS polls the Type-I index bit to
@@ -251,6 +266,9 @@ enum Pending {
     RecordNotFound,
     /// Settle reporting write-protect.
     WriteProtect,
+    /// Raise DRQ and take a turn's worth of bytes from the host (Write Track).
+    /// `buf` holds them as sent, and `pos` counts the bytes they make on the disk.
+    WriteTrack,
 }
 
 /// How long the chip takes over the motor and the head, for
@@ -735,6 +753,9 @@ impl Wd1770 {
 
     fn write_data(&mut self, value: u8) {
         self.data = value;
+        if self.pending == Pending::WriteTrack && self.drq {
+            self.write_track_byte(value);
+        }
         if self.pending == Pending::Write && self.drq && self.pos < self.buf.len() {
             self.buf[self.pos] = value;
             self.pos += 1;
@@ -931,23 +952,75 @@ impl Wd1770 {
     }
 
     fn start_write_track(&mut self) {
-        // Formatting against a fixed-geometry flat image is a no-op; accept and
-        // settle (honouring write-protect so software sees a sane result).
-        let protected = self.disks[self.drive]
-            .as_ref()
-            .is_some_and(|d| d.write_protected);
         self.busy_cycles = COMMAND_CYCLES;
         self.status = ST_MOTOR_ON | ST_BUSY;
-        self.pending = if protected {
-            Pending::WriteProtect
-        } else {
-            Pending::TypeI
+        self.pending = match &self.disks[self.drive] {
+            Some(disk) if disk.write_protected => Pending::WriteProtect,
+            Some(_) => Pending::WriteTrack,
+            None => Pending::TypeI,
         };
+    }
+
+    /// Host cycles Write Track waits for a byte before it gives up: one turn.
+    fn track_wait_cycles(&self) -> u32 {
+        if self.byte_cycles > 0 {
+            TRACK_BYTES as u32 * self.byte_cycles
+        } else {
+            INDEX_PERIOD
+        }
+    }
+
+    fn write_track_byte(&mut self, value: u8) {
+        self.buf.push(value);
+        // $F7 writes the two bytes of a CRC.
+        self.pos += if value == 0xF7 { 2 } else { 1 };
+        // Every double-density sector needs $F5, so a track without one by
+        // half-way is in single density, and full.
+        let full =
+            self.pos >= TRACK_BYTES || (self.pos >= TRACK_BYTES / 2 && !self.buf.contains(&0xF5));
+        if full {
+            self.finish_write_track(0);
+        } else {
+            self.busy_cycles = self.track_wait_cycles();
+            self.await_next_byte();
+        }
+    }
+
+    fn finish_write_track(&mut self, error: u8) {
+        self.store_track();
+        self.busy_cycles = 0;
+        self.drq = false;
+        self.status = ST_MOTOR_ON | error;
+        self.pending = Pending::TypeI;
+        self.intrq = true;
+    }
+
+    /// Put the sectors in the bytes Write Track has received onto the disk.
+    fn store_track(&mut self) {
+        let (track, side) = (self.head_track, usize::from(self.side));
+        let bytes = std::mem::take(&mut self.buf);
+        self.pos = 0;
+        let Some(disk) = self.disks[self.drive].as_mut() else {
+            return;
+        };
+        for (header, data) in track_sectors(&bytes) {
+            if header[0] == track
+                && data.len() == disk.sector_size
+                && let Some(off) = disk.offset(usize::from(track), side, header[2])
+            {
+                disk.data[off..off + data.len()].copy_from_slice(data);
+                disk.dirty = true;
+            }
+        }
     }
 
     // -- Type IV --
 
     fn force_interrupt(&mut self, _cmd: u8) {
+        if self.pending == Pending::WriteTrack {
+            // What has been written so far is on the disk.
+            self.store_track();
+        }
         self.status &= !ST_BUSY;
         self.busy_cycles = 0;
         self.drq = false;
@@ -1058,7 +1131,7 @@ impl Wd1770 {
                 match self.pending {
                     Pending::Read if crc_passed => self.finish_read_phase(),
                     Pending::Write if crc_passed => self.commit_write_phase(),
-                    Pending::Read | Pending::Write => {
+                    Pending::Read | Pending::Write | Pending::WriteTrack => {
                         self.drq = true;
                         self.status |= ST_DRQ;
                     }
@@ -1114,6 +1187,12 @@ impl Wd1770 {
                 self.status = ST_MOTOR_ON | ST_BUSY | ST_DRQ;
                 self.drq = true;
             }
+            Pending::WriteTrack if self.drq => self.finish_write_track(ST_LOST_DATA),
+            Pending::WriteTrack => {
+                self.status = ST_MOTOR_ON | ST_BUSY | ST_DRQ;
+                self.drq = true;
+                self.busy_cycles = self.track_wait_cycles();
+            }
             Pending::RecordNotFound => {
                 self.status = ST_MOTOR_ON | ST_RECORD_NOT_FOUND;
                 self.intrq = true;
@@ -1126,6 +1205,42 @@ impl Wd1770 {
             }
         }
     }
+}
+
+/// The sectors laid out in the bytes sent to Write Track: each one's track, side,
+/// number and size code, and its data. A sector cut short is left out.
+///
+/// In double density, `$F5` writes the sync byte that has to come before an address
+/// mark. Single density has no sync byte, and `$F8` to `$FE` write the marks
+/// themselves.
+fn track_sectors(bytes: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let double_density = bytes.contains(&0xF5);
+    let mut sectors = Vec::new();
+    let mut header = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        let mark = !double_density || (at > 0 && bytes[at - 1] == 0xF5);
+        let after = &bytes[at + 1..];
+        at += 1;
+        match bytes[at - 1] {
+            0xFE if mark && after.len() >= 4 => {
+                header = Some([after[0], after[1], after[2], after[3]]);
+                at += 4;
+            }
+            0xF8..=0xFB if mark => {
+                if let Some(header) = header.take() {
+                    let size = 128 << (header[3] & 3);
+                    let Some(data) = after.get(..size) else {
+                        break;
+                    };
+                    sectors.push((header, data));
+                    at += size;
+                }
+            }
+            _ => {}
+        }
+    }
+    sectors
 }
 
 /// CRC-CCITT (0x1021, init 0xFFFF) over the ID field as the WD177x computes it:
@@ -1193,6 +1308,136 @@ mod tests {
             }
         }
         Disk::new(data, tracks, 1, spt, size)
+    }
+
+    /// A track laid out as the data sheet recommends, and gap bytes to spare.
+    fn track_layout(double_density: bool, track: u8, sectors: &[u8], size: usize) -> Vec<u8> {
+        let (gap, zeros, sync, header_gap, data_gap) = if double_density {
+            (0x4E, 12, 3, 22, 24)
+        } else {
+            (0xFF, 6, 0, 11, 10)
+        };
+        let mut bytes = vec![gap; 40];
+        for &sector in sectors {
+            for field in 0..2 {
+                bytes.extend(std::iter::repeat_n(0, zeros));
+                bytes.extend(std::iter::repeat_n(0xF5, sync));
+                if field == 0 {
+                    bytes.extend([0xFE, track, 0, sector, sector_size_code(size), 0xF7]);
+                    bytes.extend(std::iter::repeat_n(gap, header_gap));
+                } else {
+                    bytes.push(0xFB);
+                    // A mark's value inside a sector is only data.
+                    bytes.extend(std::iter::repeat_n(0xFE, size - 1));
+                    bytes.extend([sector, 0xF7]);
+                    bytes.extend(std::iter::repeat_n(gap, data_gap));
+                }
+            }
+        }
+        bytes.resize(7000, gap);
+        bytes
+    }
+
+    /// Send bytes to Write Track until it finishes, and count them.
+    fn send_track(fdc: &mut Wd1770, bytes: &[u8]) -> usize {
+        fdc.write(STATUS, 0xF0);
+        let mut sent = 0;
+        while !fdc.intrq() {
+            if fdc.drq() {
+                fdc.write(DATA, bytes[sent]);
+                sent += 1;
+            } else {
+                fdc.tick();
+            }
+        }
+        sent
+    }
+
+    #[test]
+    fn write_track_formats_in_either_density() {
+        for (double_density, count, size) in [(true, 9, 512), (false, 10, 256)] {
+            for byte_cycles in [0, 64] {
+                let mut fdc = Wd1770::new();
+                fdc.set_byte_cycles(byte_cycles);
+                let blank = Disk::new(vec![0; 2 * count * size], 2, 1, count, size);
+                fdc.insert_disk(0, blank);
+                fdc.write(STATUS, 0x50); // step in to track 1
+                settle(&mut fdc);
+
+                let sectors: Vec<u8> = (1..=count as u8).collect();
+                let bytes = track_layout(double_density, 1, &sectors, size);
+                let sent = send_track(&mut fdc, &bytes);
+                // Each sector has two CRCs, sent as one byte each.
+                let turn = if double_density { 6250 } else { 3125 };
+                assert_eq!(sent, turn - 2 * count);
+                assert_eq!(fdc.read(STATUS), ST_MOTOR_ON);
+
+                let disk = fdc.disk_mut(0).expect("a disk");
+                assert!(disk.take_dirty());
+                let (first, second) = disk.data().split_at(count * size);
+                assert!(first.iter().all(|&byte| byte == 0));
+                for (sector, data) in (1..).zip(second.chunks(size)) {
+                    assert!(data[..size - 1].iter().all(|&byte| byte == 0xFE));
+                    assert_eq!(data[size - 1], sector);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn write_track_leaves_out_sectors_that_do_not_fit() {
+        let mut fdc = Wd1770::new();
+        fdc.insert_disk(0, test_disk());
+        let before = fdc.disk(0).expect("a disk").data().to_vec();
+        // The wrong track, a sector past the last, and the wrong size.
+        for (track, sector, size) in [(3, 1, 512), (0, 10, 512), (0, 1, 256)] {
+            send_track(&mut fdc, &track_layout(true, track, &[sector], size));
+            let disk = fdc.disk(0).expect("a disk");
+            assert_eq!(disk.data(), before);
+            assert!(!disk.is_dirty());
+        }
+    }
+
+    #[test]
+    fn write_track_refuses_a_protected_disk() {
+        let mut fdc = Wd1770::new();
+        fdc.insert_disk(0, test_disk().write_protected(true));
+        assert_eq!(send_track(&mut fdc, &[]), 0);
+        assert_eq!(fdc.read(STATUS), ST_MOTOR_ON | ST_WRITE_PROTECT);
+    }
+
+    #[test]
+    fn write_track_ends_when_the_host_stops() {
+        let bytes = track_layout(true, 0, &[1, 2], 512);
+        for interrupt in [false, true] {
+            for byte_cycles in [0, 64] {
+                let mut fdc = Wd1770::new();
+                fdc.set_byte_cycles(byte_cycles);
+                fdc.insert_disk(0, test_disk());
+                fdc.write(STATUS, 0xF0);
+                // Stop in the second sector's data.
+                for &byte in &bytes[..1000] {
+                    while !fdc.drq() {
+                        fdc.tick();
+                    }
+                    fdc.write(DATA, byte);
+                }
+                if interrupt {
+                    fdc.write(STATUS, 0xD0);
+                } else {
+                    let mut waited = 0;
+                    while !fdc.intrq() {
+                        fdc.tick();
+                        waited += 1;
+                        assert!(waited <= 6250 * 64 + 64, "still waiting");
+                    }
+                    assert_eq!(fdc.read(STATUS), ST_MOTOR_ON | ST_LOST_DATA);
+                }
+                let data = fdc.disk(0).expect("a disk").data();
+                assert_eq!(data[511], 1, "the first sector is on the disk");
+                assert_eq!(data[512..515], [0, 2, 0xAA], "the second is as it was");
+            }
+        }
     }
 
     #[test]
