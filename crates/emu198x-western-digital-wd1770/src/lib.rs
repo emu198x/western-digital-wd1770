@@ -1169,10 +1169,36 @@ impl Wd1770 {
         }
     }
 
+    /// How many cycles can pass before one could change INTRQ or DRQ, if the
+    /// host leaves the chip alone. `u32::MAX` when no command is running.
+    #[must_use]
+    pub fn quiet_cycles(&self) -> u32 {
+        match (self.drq_countdown, self.busy_cycles) {
+            (0, 0) => u32::MAX,
+            (0, countdown) | (countdown, _) => countdown - 1,
+        }
+    }
+
     /// Advance `cycles` host cycles, exactly as that many calls to
-    /// [`tick`](Self::tick) would. An idle controller takes them in one step.
+    /// [`tick`](Self::tick) would. The stretches in which nothing but
+    /// counters move take one step each.
     pub fn run(&mut self, mut cycles: u32) {
         while cycles != 0 {
+            let counting = self.drq_countdown > 0 || self.busy_cycles > 0;
+            let quiet = self.quiet_cycles().min(cycles);
+            if counting && quiet > 0 {
+                if let Some(timing) = self.head_timing {
+                    let revolution = timing.revolution_cycles();
+                    self.disk_position = (self.disk_position + quiet % revolution) % revolution;
+                }
+                if self.drq_countdown > 0 {
+                    self.drq_countdown -= quiet;
+                } else {
+                    self.busy_cycles -= quiet;
+                }
+                cycles -= quiet;
+                continue;
+            }
             // With nothing counting down, only the disc and the index counter
             // turn, and the status depends on where they end up.
             if self.drq_countdown == 0
@@ -2072,8 +2098,17 @@ mod tests {
                 }
                 let cycles = [50, 5_000, 50_000][random.below(3) as usize];
                 let cycles = random.below(cycles) as u32;
-                for _ in 0..cycles {
+                let quiet = stepped.quiet_cycles();
+                let lines = (stepped.intrq(), stepped.drq());
+                for cycle in 0..cycles {
                     stepped.tick();
+                    if cycle < quiet {
+                        assert_eq!(
+                            (stepped.intrq(), stepped.drq()),
+                            lines,
+                            "seed {seed}, turn {turn}, {cycle} of {quiet} quiet cycles"
+                        );
+                    }
                 }
                 run.run(cycles);
                 assert_eq!(
