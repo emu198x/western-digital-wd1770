@@ -1169,6 +1169,29 @@ impl Wd1770 {
         }
     }
 
+    /// Advance `cycles` host cycles, exactly as that many calls to
+    /// [`tick`](Self::tick) would. An idle controller takes them in one step.
+    pub fn run(&mut self, mut cycles: u32) {
+        while cycles != 0 {
+            // With nothing counting down, only the disc and the index counter
+            // turn, and the status depends on where they end up.
+            if self.drq_countdown == 0
+                && self.busy_cycles == 0
+                && self.index_counter.checked_add(cycles).is_some()
+            {
+                if let Some(timing) = self.head_timing {
+                    let revolution = timing.revolution_cycles();
+                    self.disk_position =
+                        (self.disk_position + (cycles - 1) % revolution) % revolution;
+                }
+                self.index_counter += cycles - 1;
+                cycles = 1;
+            }
+            self.tick();
+            cycles -= 1;
+        }
+    }
+
     /// Apply the settled status when a command's cycle budget expires.
     fn settle(&mut self) {
         match self.pending {
@@ -1996,5 +2019,69 @@ mod tests {
         }
         let start = [fdc.read(DATA), fdc.read(DATA), fdc.read(DATA)];
         assert_eq!(start, [0, 1, 0xAA], "track, sector and marker");
+    }
+
+    /// A small xorshift generator, so a failure repeats.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 >> 16
+        }
+
+        fn below(&mut self, limit: u64) -> u64 {
+            self.next() % limit
+        }
+
+        fn byte(&mut self) -> u8 {
+            self.next() as u8
+        }
+    }
+
+    #[test]
+    fn running_many_cycles_matches_single_cycles() {
+        for seed in 1..=24_u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut stepped = Wd1770::new();
+            // A slow host clock keeps a turn of the disc, and the wait for
+            // the motor, within reach.
+            if seed % 2 == 0 {
+                stepped.set_head_timing(HeadTiming::wd1770(20));
+            }
+            if seed % 3 == 0 {
+                stepped.set_motor_off_cycles(30_000);
+            }
+            stepped.insert_disk(0, Disk::new(vec![0; 4 * 2 * 256], 1, 4, 2, 256));
+            if seed % 4 == 0 {
+                stepped.index_counter = u32::MAX - 20_000;
+            }
+            let mut run = stepped.clone();
+            for turn in 0..150 {
+                let (register, value) = (random.below(4) as u8, random.byte());
+                for fdc in [&mut run, &mut stepped] {
+                    match value & 3 {
+                        0 => fdc.write(register, value),
+                        1 => fdc.write(STATUS, value),
+                        _ => {
+                            fdc.read(register);
+                        }
+                    }
+                }
+                let cycles = [50, 5_000, 50_000][random.below(3) as usize];
+                let cycles = random.below(cycles) as u32;
+                for _ in 0..cycles {
+                    stepped.tick();
+                }
+                run.run(cycles);
+                assert_eq!(
+                    format!("{run:?}"),
+                    format!("{stepped:?}"),
+                    "seed {seed}, turn {turn}, {cycles} cycles"
+                );
+            }
+        }
     }
 }
