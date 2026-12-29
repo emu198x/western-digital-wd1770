@@ -477,6 +477,9 @@ impl Wd1770 {
     /// - A Type II or III command with `E` set settles the head first.
     /// - A sector's data follows its header, 1.5 ms after the search starts at
     ///   the soonest. The wait for the header to come round is not modelled.
+    /// - An empty drive gives no index pulses, as the pulse comes from the hole
+    ///   in a disk. Commands still finish, though a real chip would wait for
+    ///   ever on a spin-up that counts six of them.
     /// - A sector that is not on the track takes five turns to report. That
     ///   includes the one after the last in a multiple-sector command, which
     ///   leaves the host time to end the command with Force Interrupt.
@@ -1161,7 +1164,8 @@ impl Wd1770 {
             }
         }
         if self.status & ST_BUSY == 0 && !self.drq {
-            if self.index_counter % INDEX_PERIOD < INDEX_WIDTH {
+            let turning = self.head_timing.is_none() || self.disks[self.drive].is_some();
+            if turning && self.index_counter % INDEX_PERIOD < INDEX_WIDTH {
                 self.status |= ST_INDEX;
             } else {
                 self.status &= !ST_INDEX;
@@ -2118,5 +2122,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The Tatung Einstein's ROM waits for an index pulse to tell a loaded
+    /// drive from an empty one.
+    #[test]
+    fn an_empty_drive_with_real_times_gives_no_index_pulses() {
+        let pulses = |timing: bool, disk: bool| {
+            let mut fdc = Wd1770::new();
+            if timing {
+                fdc.set_head_timing(HeadTiming::wd1770(4_000));
+            }
+            if disk {
+                fdc.insert_disk(0, Disk::new(vec![0; 10 * 512], 1, 1, 10, 512));
+            }
+            fdc.write(0, 0x08);
+            fdc.run(8_000_000);
+            (0..4 * INDEX_PERIOD)
+                .filter(|_| {
+                    fdc.tick();
+                    fdc.read(0) & ST_INDEX != 0
+                })
+                .count()
+        };
+        assert_eq!(pulses(true, false), 0);
+        assert!(pulses(true, true) > 0);
+        assert!(pulses(false, false) > 0, "without real times, as before");
     }
 }
