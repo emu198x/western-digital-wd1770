@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.6...emu198x-western-digital-wd1770-v0.1.7) - 2026-12-29
+
+### Performance
+
+- run an idle WD1770 through many cycles at once
+
 ## [0.1.6](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.5...emu198x-western-digital-wd1770-v0.1.6) - 2026-12-26
 
 ### Added
