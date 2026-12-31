@@ -36,10 +36,34 @@
 //! [`set_head_timing`](Wd1770::set_head_timing). Sector transfers then wait for
 //! the motor and the head too, but still not for the sector to come round.
 //!
+//! # Disks that do not fit a grid
+//!
+//! A [`Disk`] is usually a plain grid of sectors: every track alike, with IDs
+//! that count up from the first and give the track the head is on.
+//! [`Disk::from_recorded_tracks`] makes one from each track's own list of
+//! sectors instead, with the IDs, marks and CRC errors recorded on it.
+//!
+//! On such a disk the chip looks for sectors as the data sheet describes:
+//!
+//! - The ID's track must match the track register, its sector the sector
+//!   register, and its CRC must be right. The WD1770 and WD1772 don't compare the
+//!   side: only the WD1773 has that flag.
+//! - The search starts with the next sector to pass the head, so when several
+//!   have the same ID, repeated reads reach each in turn. Read Address gives the
+//!   next ID.
+//! - If none matches, the chip reports Record Not Found, with CRC Error too if it
+//!   saw an ID with a bad CRC.
+//! - After Read Sector, status bit 5 gives the type of data mark. A bad data CRC
+//!   sets CRC Error, and ends the command even if it is for several sectors.
+//! - A Type I command with `V` set reports Seek Error if no ID on the track
+//!   matches the track register.
+//! - Write Sector records the kind of data mark its `a0` bit asks for.
+//! - Write Track replaces the track, whatever IDs and sizes it is given.
+//!
 //! # Formatting
 //!
 //! Write Track takes a turn of the disk's worth of bytes: 6,250 in double density
-//! or 3,125 in single. It then stores the sectors laid out in them. The image's
+//! or 3,125 in single. It then stores the sectors laid out in them. A grid's
 //! geometry is fixed, so a sector goes in only if its number and size fit, and its
 //! header gives the track the head is on. The header's side isn't checked. Sectors
 //! already on the track and not laid out again stay as they were, where a real
@@ -58,6 +82,13 @@
 
 #![forbid(unsafe_code)]
 
+mod recorded;
+
+use std::borrow::Cow;
+
+pub use recorded::RecordedSector;
+use recorded::RecordedTracks;
+
 // ---------------------------------------------------------------------------
 // Status register bits
 // ---------------------------------------------------------------------------
@@ -72,20 +103,12 @@ const ST_INDEX: u8 = 0x02; // Type I (idle): index pulse — same bit
 const ST_TRACK0: u8 = 0x04; // Type I: head over track 0
 const ST_LOST_DATA: u8 = 0x04; // Type III: the host stopped sending a track
 const ST_RECORD_NOT_FOUND: u8 = 0x10; // Type II/III — same bit as seek error
+const ST_SEEK_ERROR: u8 = 0x10; // Type I with V set: no ID gives this track
+const ST_CRC_ERROR: u8 = 0x08;
+const ST_RECORD_TYPE: u8 = 0x20; // Type II read: deleted-data mark
 const ST_WRITE_PROTECT: u8 = 0x40;
 const ST_SPIN_UP: u8 = 0x20; // Type I: spin-up complete
 const ST_MOTOR_ON: u8 = 0x80; // WD1770 has no READY input; bit 7 is Motor On
-
-// The remaining status bits are part of the faithful register map but are never
-// raised by the relaxed timing model (a clean flat image has no CRC/seek
-// failures, and deleted-data marks are not synthesised). Kept named so the layout is complete and future work can
-// raise them.
-#[allow(dead_code)]
-mod unmodelled_status {
-    pub const ST_CRC_ERROR: u8 = 0x08;
-    pub const ST_SEEK_ERROR: u8 = 0x10; // Type I
-    pub const ST_RECORD_TYPE: u8 = 0x20; // Type II read: deleted-data mark
-}
 
 /// Host cycles a command "runs" before it settles. Relaxed — the real settle
 /// depends on the step rate and disk rotation; this is a fixed budget chosen so
@@ -106,12 +129,13 @@ const INDEX_WIDTH: u32 = 400;
 // Disk
 // ---------------------------------------------------------------------------
 
-/// A floppy image as a flat, side-interleaved sector dump plus its geometry.
+/// A floppy image: a flat, side-interleaved sector dump plus its geometry, or
+/// [each track's own sectors](Self::from_recorded_tracks).
 ///
-/// Sectors are stored track-major, then side, then sector:
+/// In a flat dump, sectors are stored track-major, then side, then sector:
 /// `(((track * sides) + side) * sectors_per_track + (id - first_sector_id)) * sector_size`.
 /// This matches the common `.dsk`/raw layout for fixed-geometry CP/M disks.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Disk {
     data: Vec<u8>,
     tracks: usize,
@@ -124,6 +148,68 @@ pub struct Disk {
     write_protected: bool,
     /// Set when a Write Sector has modified `data` since the last `take_dirty`.
     dirty: bool,
+    /// Each track's own sectors. The grid above is then empty.
+    recorded: Option<RecordedTracks>,
+}
+
+/// A [`Disk`] as it is saved. Its fields are the grid's, so a grid's bytes don't
+/// depend on whether this crate knows about recorded tracks. Those go in `data`,
+/// with every size 0.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename = "Disk")]
+struct SavedDisk<'a> {
+    data: Cow<'a, [u8]>,
+    tracks: usize,
+    sides: usize,
+    sectors_per_track: usize,
+    sector_size: usize,
+    first_sector_id: u8,
+    write_protected: bool,
+    dirty: bool,
+}
+
+impl serde::Serialize for Disk {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SavedDisk {
+            data: match &self.recorded {
+                Some(recorded) => Cow::Owned(recorded.to_bytes()),
+                None => Cow::Borrowed(&self.data),
+            },
+            tracks: self.tracks,
+            sides: self.sides,
+            sectors_per_track: self.sectors_per_track,
+            sector_size: self.sector_size,
+            first_sector_id: self.first_sector_id,
+            write_protected: self.write_protected,
+            dirty: self.dirty,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Disk {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let saved = SavedDisk::deserialize(deserializer)?;
+        let mut disk = Self {
+            data: saved.data.into_owned(),
+            tracks: saved.tracks,
+            sides: saved.sides,
+            sectors_per_track: saved.sectors_per_track,
+            sector_size: saved.sector_size,
+            first_sector_id: saved.first_sector_id,
+            write_protected: saved.write_protected,
+            dirty: saved.dirty,
+            recorded: None,
+        };
+        if disk.sector_size == 0 && RecordedTracks::recognises(&disk.data) {
+            let bytes = std::mem::take(&mut disk.data);
+            disk.recorded = RecordedTracks::from_bytes(&bytes);
+            if disk.recorded.is_none() {
+                return Err(serde::de::Error::custom("damaged track lists"));
+            }
+        }
+        Ok(disk)
+    }
 }
 
 impl Disk {
@@ -147,7 +233,41 @@ impl Disk {
             first_sector_id: 1,
             write_protected: false,
             dirty: false,
+            recorded: None,
         }
+    }
+
+    /// Build a disk from the sectors recorded on each track, in the order they
+    /// pass the head. `tracks` holds track 0's sides, then track 1's, and so on.
+    /// A track with no sectors is unformatted.
+    ///
+    /// Such a disk has no flat dump. [`data`](Self::data) is empty, and
+    /// [`sectors_per_track`](Self::sectors_per_track) and
+    /// [`sector_size`](Self::sector_size) are 0; read it with
+    /// [`recorded_track`](Self::recorded_track).
+    #[must_use]
+    pub fn from_recorded_tracks(tracks: Vec<Vec<RecordedSector>>, sides: usize) -> Self {
+        let sides = sides.max(1);
+        let recorded = RecordedTracks::new(tracks);
+        Self {
+            tracks: recorded.len().div_ceil(sides),
+            recorded: Some(recorded),
+            ..Self::new(Vec::new(), 0, sides, 0, 0)
+        }
+    }
+
+    /// The sectors recorded on a track, for a disk from
+    /// [`from_recorded_tracks`](Self::from_recorded_tracks). `None` if the disk
+    /// is a flat dump, or has no such track.
+    #[must_use]
+    pub fn recorded_track(&self, track: usize, side: usize) -> Option<&[RecordedSector]> {
+        let index = self.track_index(track, side)?;
+        self.recorded.as_ref()?.track(index)
+    }
+
+    /// Where a track comes in the image.
+    fn track_index(&self, track: usize, side: usize) -> Option<usize> {
+        (track < self.tracks && side < self.sides).then_some(track * self.sides + side)
     }
 
     /// Set the lowest sector ID used on a track (default 1).
@@ -170,7 +290,7 @@ impl Disk {
         self.sides
     }
 
-    /// Sector size in bytes.
+    /// Sector size in bytes, or 0 if the tracks have their own.
     #[must_use]
     pub fn sector_size(&self) -> usize {
         self.sector_size
@@ -182,7 +302,8 @@ impl Disk {
         self.tracks
     }
 
-    /// Number of sector slots on each track and side.
+    /// Number of sector slots on each track and side, or 0 if the tracks have
+    /// their own.
     #[must_use]
     pub fn sectors_per_track(&self) -> usize {
         self.sectors_per_track
@@ -212,7 +333,9 @@ impl Disk {
         std::mem::replace(&mut self.dirty, false)
     }
 
-    /// The backing bytes (for write-back to a file).
+    /// The backing bytes (for write-back to a file). Empty for a disk from
+    /// [`from_recorded_tracks`](Self::from_recorded_tracks), whose sectors don't
+    /// fit a flat dump.
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.data
@@ -221,9 +344,7 @@ impl Disk {
     /// Byte offset of (track, side, sector-id) in the flat dump, or `None` when
     /// the address is outside the geometry or the buffer is too short.
     fn offset(&self, track: usize, side: usize, sector_id: u8) -> Option<usize> {
-        if side >= self.sides || track >= self.tracks {
-            return None;
-        }
+        let track_index = self.track_index(track, side)?;
         if sector_id < self.first_sector_id {
             return None;
         }
@@ -231,7 +352,6 @@ impl Disk {
         if sector_index >= self.sectors_per_track {
             return None;
         }
-        let track_index = track * self.sides + side;
         let off = (track_index * self.sectors_per_track + sector_index) * self.sector_size;
         (off + self.sector_size <= self.data.len()).then_some(off)
     }
@@ -269,6 +389,8 @@ enum Pending {
     /// Raise DRQ and take a turn's worth of bytes from the host (Write Track).
     /// `buf` holds them as sent, and `pos` counts the bytes they make on the disk.
     WriteTrack,
+    /// Settle reporting a seek error.
+    SeekError,
 }
 
 /// How long the chip takes over the motor and the head, for
@@ -283,6 +405,9 @@ pub struct HeadTiming {
     /// Milliseconds the head takes to settle.
     settle_ms: u32,
 }
+
+/// Bytes Read Address gives: an ID field and its CRC. No sector is so short.
+const ID_FIELD_BYTES: usize = 6;
 
 /// One turn of the disk at 300 RPM.
 const REVOLUTION_MS: u32 = 200;
@@ -378,6 +503,10 @@ pub struct Wd1770 {
     /// motor-off delay.
     #[serde(skip)]
     head_timing: Option<HeadTiming>,
+    /// Whether a one-sided disk is in a drive with one head, as set by
+    /// [`set_one_headed_drives`](Wd1770::set_one_headed_drives). Not saved.
+    #[serde(skip)]
+    one_headed_drives: bool,
     /// While a Type I command waits for the motor, the `busy_cycles` that will
     /// be left once it is up to speed. Not saved.
     #[serde(skip)]
@@ -418,6 +547,7 @@ impl Default for Wd1770 {
             index_counter: 0,
             motor_off_cycles: 0,
             head_timing: None,
+            one_headed_drives: false,
             spin_up_until: None,
             disk_position: 0,
             byte_cycles: 0,
@@ -472,8 +602,8 @@ impl Wd1770 {
     /// - A Type I command with `V` set settles the head, then waits for a
     ///   sector header to pass. The headers are spread evenly round the disk,
     ///   which turns all the time; [`set_disk_position`](Self::set_disk_position)
-    ///   says where it is. The check always passes, and without a disk it is
-    ///   skipped.
+    ///   says where it is. On a flat dump the check always passes, and without a
+    ///   disk it is skipped.
     /// - A Type II or III command with `E` set settles the head first.
     /// - A sector's data follows its header, 1.5 ms after the search starts at
     ///   the soonest. The wait for the header to come round is not modelled.
@@ -492,6 +622,28 @@ impl Wd1770 {
     /// controller.
     pub fn set_head_timing(&mut self, timing: HeadTiming) {
         self.head_timing = Some(timing);
+    }
+
+    /// Treat a drive holding a one-sided disk as one with a single head, which
+    /// ignores the side-select line: whichever side is selected, it reads and
+    /// writes the only one there is. A disk with two sides isn't affected.
+    ///
+    /// Without this, the default, a one-sided disk has nothing on side 1. The
+    /// setting is not saved, so set it again after restoring a controller.
+    pub fn set_one_headed_drives(&mut self, one_headed: bool) {
+        self.one_headed_drives = one_headed;
+    }
+
+    /// The side of the disk that is under the selected head.
+    fn head(&self) -> usize {
+        let one_sided = self.disks[self.drive]
+            .as_ref()
+            .is_some_and(|disk| disk.sides == 1);
+        if self.one_headed_drives && one_sided {
+            0
+        } else {
+            usize::from(self.side)
+        }
     }
 
     /// Put the disk where it is after turning for `cycles` host cycles. The
@@ -607,6 +759,7 @@ impl Wd1770 {
             byte_cycles: self.byte_cycles,
             motor_off_cycles: self.motor_off_cycles,
             head_timing: self.head_timing,
+            one_headed_drives: self.one_headed_drives,
             ..Self::default()
         };
         self.command(0x03);
@@ -821,6 +974,9 @@ impl Wd1770 {
             0xF0 => self.start_write_track(),
             _ => unreachable!(),
         }
+        if cmd & 0x84 == 0x04 && self.track_is_elsewhere() {
+            self.pending = Pending::SeekError;
+        }
         // Spin-up is a whole number of turns, so it leaves the disk in place.
         let after_spin_up = self.command_cycles(cmd, true, tracks, spin_up_left);
         if !motor_on {
@@ -900,19 +1056,24 @@ impl Wd1770 {
         self.busy_cycles = COMMAND_CYCLES;
         self.status = ST_MOTOR_ON | ST_BUSY;
 
-        let size = self.disks[self.drive].as_ref().map(Disk::sector_size);
         let protected = self.disks[self.drive]
             .as_ref()
             .is_some_and(|d| d.write_protected);
 
-        match (size, protected) {
-            (_, true) => self.pending = Pending::WriteProtect,
-            (Some(size), false) if self.sector_addressable(self.xfer_sector) => {
+        if protected {
+            self.pending = Pending::WriteProtect;
+            return;
+        }
+        if let Some(recorded) = self.recorded_mut() {
+            recorded.writes_deleted = cmd & 0x01 != 0;
+        }
+        match self.find_sector_to_write(self.xfer_sector) {
+            Some(size) => {
                 self.buf = vec![0u8; size];
                 self.pos = 0;
                 self.pending = Pending::Write;
             }
-            _ => self.pending = Pending::RecordNotFound,
+            None => self.pending = Pending::RecordNotFound,
         }
     }
 
@@ -922,12 +1083,33 @@ impl Wd1770 {
         self.busy_cycles = COMMAND_CYCLES;
         self.status = ST_MOTOR_ON | ST_BUSY;
 
-        if let Some(disk) = self.disks[self.drive].as_ref() {
+        if self.is_recorded() {
+            let Some(sector) = self.find_recorded(|_| true) else {
+                self.pending = Pending::RecordNotFound;
+                return;
+            };
+            let [id_track, id_side, id_sector, size_code] = sector.id();
+            let mut crc = id_field_crc(id_track, id_side, id_sector, size_code);
+            if sector.has_id_crc_error() {
+                crc = !crc;
+            }
+            self.buf = vec![
+                id_track,
+                id_side,
+                id_sector,
+                size_code,
+                (crc >> 8) as u8,
+                (crc & 0xFF) as u8,
+            ];
+            self.pos = 0;
+            self.pending = Pending::Read;
+            self.sector = id_track;
+        } else if let Some(disk) = self.disks[self.drive].as_ref() {
             // Report the first ID field on the current track: the head's track
             // number, the selected side, the lowest sector ID, the size code,
             // and a real CRC over the ID address mark + fields.
             let id_track = self.head_track;
-            let id_side = self.side;
+            let id_side = self.head() as u8;
             let id_sector = disk.first_sector_id;
             let size_code = sector_size_code(disk.sector_size);
             let crc = id_field_crc(id_track, id_side, id_sector, size_code);
@@ -1000,13 +1182,36 @@ impl Wd1770 {
 
     /// Put the sectors in the bytes Write Track has received onto the disk.
     fn store_track(&mut self) {
-        let (track, side) = (self.head_track, usize::from(self.side));
+        let (track, side) = (self.head_track, self.head());
         let bytes = std::mem::take(&mut self.buf);
-        self.pos = 0;
+        let written = std::mem::take(&mut self.pos);
         let Some(disk) = self.disks[self.drive].as_mut() else {
             return;
         };
-        for (header, data) in track_sectors(&bytes) {
+        if let Some(index) = disk.track_index(usize::from(track), side)
+            && let Some(recorded) = &mut disk.recorded
+        {
+            let turn = if bytes.contains(&0xF5) {
+                TRACK_BYTES
+            } else {
+                TRACK_BYTES / 2
+            };
+            let sectors = track_sectors(&bytes)
+                .into_iter()
+                .filter_map(|laid_out| {
+                    let sector = RecordedSector::new(laid_out.header, laid_out.data.to_vec())?;
+                    Some(
+                        sector
+                            .with_deleted_mark(laid_out.deleted)
+                            .with_id_crc_error(!laid_out.header_crc)
+                            .with_data_crc_error(!laid_out.data_crc),
+                    )
+                })
+                .collect();
+            disk.dirty |= written > 0 && recorded.format(index, sectors, written, turn);
+            return;
+        }
+        for LaidOutSector { header, data, .. } in track_sectors(&bytes) {
             if header[0] == track
                 && data.len() == disk.sector_size
                 && let Some(off) = disk.offset(usize::from(track), side, header[2])
@@ -1046,23 +1251,120 @@ impl Wd1770 {
 
     // -- Helpers --
 
-    fn sector_addressable(&self, sector: u8) -> bool {
-        self.disks[self.drive]
-            .as_ref()
-            .and_then(|d| d.offset(self.head_track as usize, self.side as usize, sector))
-            .is_some()
+    /// The selected drive's disk, if it holds each track's own sectors.
+    fn recorded(&self) -> Option<&RecordedTracks> {
+        self.disks[self.drive].as_ref()?.recorded.as_ref()
     }
 
-    fn fetch_sector(&self, sector: u8) -> Option<Vec<u8>> {
+    fn recorded_mut(&mut self) -> Option<&mut RecordedTracks> {
+        self.disks[self.drive].as_mut()?.recorded.as_mut()
+    }
+
+    fn is_recorded(&self) -> bool {
+        self.recorded().is_some()
+    }
+
+    /// Where the track under the head comes in the image.
+    fn track_under_head(&self) -> Option<usize> {
+        self.disks[self.drive]
+            .as_ref()?
+            .track_index(usize::from(self.head_track), self.head())
+    }
+
+    /// The next recorded sector to pass the head that `wanted` accepts.
+    fn find_recorded(
+        &mut self,
+        wanted: impl Fn(&RecordedSector) -> bool,
+    ) -> Option<&RecordedSector> {
+        let track = self.track_under_head()?;
+        self.recorded_mut()?.find(track, wanted)
+    }
+
+    /// The recorded sector that `sector` and the track register ask for.
+    fn find_recorded_sector(&mut self, sector: u8) -> Option<&RecordedSector> {
+        let track = self.track;
+        self.find_recorded(|recorded| {
+            let id = recorded.id();
+            id[0] == track && id[2] == sector && !recorded.has_id_crc_error()
+        })
+    }
+
+    /// The recorded sector the head last stopped at.
+    fn current_recorded(&self) -> Option<&RecordedSector> {
+        self.recorded()?.current(self.track_under_head()?)
+    }
+
+    /// The recorded sectors under the head.
+    fn recorded_under_head(&self) -> &[RecordedSector] {
+        self.track_under_head()
+            .and_then(|track| self.recorded()?.track(track))
+            .unwrap_or_default()
+    }
+
+    /// Whether a disk with recorded IDs has none here that the verify of a Type
+    /// I command accepts.
+    fn track_is_elsewhere(&self) -> bool {
+        self.is_recorded()
+            && !self
+                .recorded_under_head()
+                .iter()
+                .any(|sector| sector.id()[0] == self.track && !sector.has_id_crc_error())
+    }
+
+    /// CRC Error, if a search of the whole track passed an ID with a bad CRC.
+    fn id_crc_status(&self) -> u8 {
+        let passed = self
+            .recorded_under_head()
+            .iter()
+            .any(RecordedSector::has_id_crc_error);
+        if passed { ST_CRC_ERROR } else { 0 }
+    }
+
+    /// Find a sector to write, and return its size.
+    fn find_sector_to_write(&mut self, sector: u8) -> Option<usize> {
+        if self.is_recorded() {
+            return Some(self.find_recorded_sector(sector)?.data().len());
+        }
         let disk = self.disks[self.drive].as_ref()?;
-        let off = disk.offset(self.head_track as usize, self.side as usize, sector)?;
+        disk.offset(self.head_track as usize, self.head(), sector)?;
+        Some(disk.sector_size)
+    }
+
+    fn fetch_sector(&mut self, sector: u8) -> Option<Vec<u8>> {
+        if self.is_recorded() {
+            return Some(self.find_recorded_sector(sector)?.data().to_vec());
+        }
+        let disk = self.disks[self.drive].as_ref()?;
+        let off = disk.offset(self.head_track as usize, self.head(), sector)?;
         Some(disk.data[off..off + disk.sector_size].to_vec())
+    }
+
+    /// What the status says of the sector or ID field just read.
+    fn read_result(&self) -> u8 {
+        let Some(sector) = self.current_recorded() else {
+            return 0;
+        };
+        let mut result = 0;
+        if self.buf.len() == ID_FIELD_BYTES {
+            if sector.has_id_crc_error() {
+                result |= ST_CRC_ERROR;
+            }
+        } else {
+            if sector.has_data_crc_error() {
+                result |= ST_CRC_ERROR;
+            }
+            if sector.is_deleted() {
+                result |= ST_RECORD_TYPE;
+            }
+        }
+        result
     }
 
     /// Called when a read data phase drains; advances to the next sector for a
     /// multi-sector read or settles the command.
     fn finish_read_phase(&mut self) {
-        if self.multi {
+        let result = self.read_result();
+        if self.multi && result & ST_CRC_ERROR == 0 {
             let next = self.xfer_sector.wrapping_add(1);
             if let Some(bytes) = self.fetch_sector(next) {
                 self.xfer_sector = next;
@@ -1079,7 +1381,7 @@ impl Wd1770 {
                 return;
             }
         }
-        self.status = ST_MOTOR_ON;
+        self.status = ST_MOTOR_ON | result;
         self.pending = Pending::TypeI;
         self.intrq = true;
     }
@@ -1087,23 +1389,23 @@ impl Wd1770 {
     /// Called when a write data phase fills; commits the buffer to the image and
     /// advances or settles.
     fn commit_write_phase(&mut self) {
-        let (track, side, sector) = (
-            self.head_track as usize,
-            self.side as usize,
-            self.xfer_sector,
-        );
-        if let Some(disk) = self.disks[self.drive].as_mut()
-            && let Some(off) = disk.offset(track, side, sector)
-        {
-            disk.data[off..off + disk.sector_size].copy_from_slice(&self.buf);
-            disk.dirty = true;
+        let (track, side, sector) = (self.head_track as usize, self.head(), self.xfer_sector);
+        if let Some(disk) = self.disks[self.drive].as_mut() {
+            if let Some(off) = disk.offset(track, side, sector) {
+                disk.data[off..off + disk.sector_size].copy_from_slice(&self.buf);
+                disk.dirty = true;
+            } else if let Some(index) = disk.track_index(track, side)
+                && let Some(recorded) = &mut disk.recorded
+            {
+                disk.dirty |= recorded.write_current(index, sector, &self.buf);
+            }
         }
         if self.multi {
             let next = sector.wrapping_add(1);
-            if self.sector_addressable(next) {
+            if let Some(size) = self.find_sector_to_write(next) {
                 self.xfer_sector = next;
                 self.sector = next;
-                self.buf.iter_mut().for_each(|b| *b = 0);
+                self.buf = vec![0; size];
                 self.pos = 0;
                 self.busy_cycles = self.next_sector_cycles();
                 self.status = ST_MOTOR_ON | ST_BUSY;
@@ -1225,8 +1527,12 @@ impl Wd1770 {
     /// Apply the settled status when a command's cycle budget expires.
     fn settle(&mut self) {
         match self.pending {
-            Pending::TypeI => {
+            Pending::TypeI | Pending::SeekError => {
                 self.status = ST_MOTOR_ON;
+                if self.pending == Pending::SeekError {
+                    self.status |= ST_SEEK_ERROR | self.id_crc_status();
+                    self.pending = Pending::TypeI;
+                }
                 if self.head_timing.is_some() {
                     self.status |= ST_SPIN_UP;
                 }
@@ -1247,7 +1553,7 @@ impl Wd1770 {
                 self.busy_cycles = self.track_wait_cycles();
             }
             Pending::RecordNotFound => {
-                self.status = ST_MOTOR_ON | ST_RECORD_NOT_FOUND;
+                self.status = ST_MOTOR_ON | ST_RECORD_NOT_FOUND | self.id_crc_status();
                 self.intrq = true;
                 self.pending = Pending::TypeI;
             }
@@ -1260,13 +1566,25 @@ impl Wd1770 {
     }
 }
 
-/// The sectors laid out in the bytes sent to Write Track: each one's track, side,
-/// number and size code, and its data. A sector cut short is left out.
+/// A sector laid out in the bytes sent to Write Track.
+struct LaidOutSector<'a> {
+    /// Track, side, number and size code.
+    header: [u8; 4],
+    data: &'a [u8],
+    /// Whether it has a deleted-data mark.
+    deleted: bool,
+    /// Whether a CRC was written after the header, and after the data.
+    header_crc: bool,
+    data_crc: bool,
+}
+
+/// The sectors laid out in the bytes sent to Write Track. A sector cut short is
+/// left out.
 ///
 /// In double density, `$F5` writes the sync byte that has to come before an address
 /// mark. Single density has no sync byte, and `$F8` to `$FE` write the marks
-/// themselves.
-fn track_sectors(bytes: &[u8]) -> Vec<([u8; 4], &[u8])> {
+/// themselves. `$F7` writes a CRC.
+fn track_sectors(bytes: &[u8]) -> Vec<LaidOutSector<'_>> {
     let double_density = bytes.contains(&0xF5);
     let mut sectors = Vec::new();
     let mut header = None;
@@ -1277,16 +1595,23 @@ fn track_sectors(bytes: &[u8]) -> Vec<([u8; 4], &[u8])> {
         at += 1;
         match bytes[at - 1] {
             0xFE if mark && after.len() >= 4 => {
-                header = Some([after[0], after[1], after[2], after[3]]);
+                let id = [after[0], after[1], after[2], after[3]];
+                header = Some((id, after.get(4) == Some(&0xF7)));
                 at += 4;
             }
-            0xF8..=0xFB if mark => {
-                if let Some(header) = header.take() {
-                    let size = 128 << (header[3] & 3);
+            data_mark @ 0xF8..=0xFB if mark => {
+                if let Some((header, header_crc)) = header.take() {
+                    let size = recorded::size_of_code(header[3]);
                     let Some(data) = after.get(..size) else {
                         break;
                     };
-                    sectors.push((header, data));
+                    sectors.push(LaidOutSector {
+                        header,
+                        data,
+                        deleted: data_mark < 0xFA,
+                        header_crc,
+                        data_crc: after.get(size) == Some(&0xF7),
+                    });
                     at += size;
                 }
             }

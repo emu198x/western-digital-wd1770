@@ -38,6 +38,14 @@ software observes:
 - **Disks:** up to four drives, each holding a flat, side-interleaved sector
   image with its geometry. Write protection is per disk, and a disk reports
   when a write has changed it.
+- **Drives with one head:** with `set_one_headed_drives`, a drive holding a
+  one-sided disk ignores the side-select line. Otherwise side 1 of such a disk
+  has nothing on it, which is the default.
+- **Disks that don't fit a grid:** a disk can instead hold each track's own list
+  of sectors, with the IDs, deleted-data marks and CRC errors recorded on them
+  (`Disk::from_recorded_tracks`). The chip then finds a sector by its recorded
+  track, number and ID CRC, and reports deleted marks, CRC errors and seek
+  errors.
 
 The machine steps the chip once per host cycle. It owns no bus and makes no
 callbacks: the machine reads and drives its pins between ticks.
@@ -82,6 +90,8 @@ implementation, not a measurement of hardware.
 | Read Sector, multi-sector reads, Read Address | The tests name no source |
 | Write Sector round trip, write protection | The tests name no source |
 | Write Track | Special bytes and layout: Western Digital WD177X-00 data sheet |
+| Disks with recorded tracks ([`tests/recorded_tracks.rs`](https://github.com/emu198x/western-digital-wd1770/blob/main/crates/emu198x-western-digital-wd1770/tests/recorded_tracks.rs)) | What is compared, and the status bits: Western Digital WD177X-00 data sheet. MAME's `wd_fdc.cpp` agrees, except that it reads on past a data CRC error in a multi-sector read, where the data sheet ends the command |
+| Saved form of a flat disk | The layout version 0.1.9 saved |
 | Missing disk and missing sector | The tests name no source |
 | Force Interrupt, idle index pulse | The tests name no source |
 | Master reset, paced data transfer | The tests name no source |
@@ -128,12 +138,18 @@ These are places where I don't know that the crate is right.
   by default `DRQ` stays high while bytes remain.
 - **Lost data.** `LOST DATA`, where the host fails to service `DRQ` in time, is
   raised only when the host stops part-way through Write Track.
-- **Some status bits.** CRC error, seek error, spin-up complete and the
-  deleted-data mark are in the register map but are never raised.
+- **Recorded IDs on a flat image.** The chip takes every ID to be right for the
+  track the head is on, so it never raises CRC error, seek error or the
+  deleted-data mark, and it doesn't compare the track register. Only a disk with
+  recorded tracks does those.
+- **The time a sector takes to come round.** Sectors on a recorded track pass in
+  order, one search after another, but the search takes no longer for the ones
+  further round.
 - **Read Track.** It is accepted and completes cleanly, but returns nothing.
-- **Formats the image can't hold.** Write Track stores only sectors that fit the
+- **Formats a flat image can't hold.** Write Track stores only sectors that fit the
   image's geometry. Sectors it doesn't lay out again stay as they were, where a
-  real disk would lose them. It doesn't wait for the index hole.
+  real disk would lose them. On a disk with recorded tracks it replaces the
+  track. It doesn't wait for the index hole.
 
 ## Reporting a difference from real hardware
 
