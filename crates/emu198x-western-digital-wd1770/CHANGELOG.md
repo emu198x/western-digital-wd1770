@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.9...emu198x-western-digital-wd1770-v0.1.10) - 2026-12-31
+
+### Added
+
+- read and write disks whose sectors do not fit a grid
+
 ## [0.1.9](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.8...emu198x-western-digital-wd1770-v0.1.9) - 2026-12-29
 
 ### Fixed
