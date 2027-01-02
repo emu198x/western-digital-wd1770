@@ -18,9 +18,30 @@
 //!   cleanly, but returns nothing.
 //! - **Type IV** — Force Interrupt.
 //!
-//! Status-register semantics are composed per command type (the WD177x reuses
-//! the same status bits with different meanings for Type I vs Type II/III), and
 //! `INTRQ` / `DRQ` are exposed as pins.
+//!
+//! # What the status bits mean
+//!
+//! Three status bits depend on the last command:
+//!
+//! | Bit | Type I            | Type II and III               |
+//! |-----|-------------------|-------------------------------|
+//! | 1   | the index pulse   | a copy of `DRQ`               |
+//! | 2   | the head is at track 0 | Lost Data                |
+//! | 5   | Spin-up complete  | a deleted-data mark was read  |
+//!
+//! A Type II or III command's meanings last until the next command, not just
+//! until it ends. So once a sector has been read, bit 1 stays clear however often
+//! the index hole passes. Force Interrupt depends on what it finds:
+//!
+//! - with a command running, it clears Busy and leaves the other bits, and their
+//!   meanings, as they were. This crate also drops `DRQ`, and bit 1 with it.
+//! - with none running, it gives a Type I status.
+//!
+//! Source: *WD177X-00 Floppy Disk Formatter/Controller* (Western Digital),
+//! "Status Register" and the status register description. The *WD279X-02*
+//! data sheet has the same rules in the same words. There, and on the WD1773,
+//! bit 5 of a Type I status is Head Loaded instead of Spin-up.
 //!
 //! # What is *not* modelled (relaxed timing)
 //!
@@ -375,7 +396,8 @@ fn sector_size_code(size: usize) -> u8 {
 /// knows how to finish it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 enum Pending {
-    /// No data phase: settle to an idle Type-I status.
+    /// No data phase: settle to an idle Type-I status. An idle chip stays here
+    /// while its status has the Type I meanings.
     #[default]
     TypeI,
     /// Raise DRQ and stream `buf` to the host (Read Sector / Read Address).
@@ -391,6 +413,12 @@ enum Pending {
     WriteTrack,
     /// Settle reporting a seek error.
     SeekError,
+    /// No data phase: settle to an idle Type II/III status. An idle chip stays
+    /// here while its status has those meanings, until the next command.
+    ///
+    /// Last, so that the others keep their numbers in saved states. A state saved
+    /// before this existed has [`TypeI`](Self::TypeI) here after any command.
+    Transferred,
 }
 
 /// How long the chip takes over the motor and the head, for
@@ -1152,7 +1180,9 @@ impl Wd1770 {
 
     fn start_read_track(&mut self) {
         // Raw-track read is not bit-cell modelled; accept and settle cleanly.
-        self.begin_type_i(Pending::TypeI);
+        self.busy_cycles = COMMAND_CYCLES;
+        self.status = ST_MOTOR_ON | ST_BUSY;
+        self.pending = Pending::Transferred;
     }
 
     fn start_write_track(&mut self) {
@@ -1161,7 +1191,7 @@ impl Wd1770 {
         self.pending = match &self.disks[self.drive] {
             Some(disk) if disk.write_protected => Pending::WriteProtect,
             Some(_) => Pending::WriteTrack,
-            None => Pending::TypeI,
+            None => Pending::Transferred,
         };
     }
 
@@ -1195,7 +1225,7 @@ impl Wd1770 {
         self.busy_cycles = 0;
         self.drq = false;
         self.status = ST_MOTOR_ON | error;
-        self.pending = Pending::TypeI;
+        self.pending = Pending::Transferred;
         self.intrq = true;
     }
 
@@ -1248,13 +1278,21 @@ impl Wd1770 {
             // What has been written so far is on the disk.
             self.store_track();
         }
-        self.status &= !ST_BUSY;
+        let transferring = self.status & ST_BUSY != 0
+            && !matches!(self.pending, Pending::TypeI | Pending::SeekError);
         self.busy_cycles = 0;
         self.drq = false;
-        self.pending = Pending::TypeI;
         self.buf.clear();
         self.pos = 0;
         self.multi = false;
+        self.intrq = true;
+        if transferring {
+            // The status is still the stopped command's.
+            self.status &= !(ST_BUSY | ST_DRQ);
+            self.pending = Pending::Transferred;
+            return;
+        }
+        self.pending = Pending::TypeI;
         // Settle to an idle Type-I status, with Track-0 if applicable. The
         // command does not start a motor that has stopped.
         let stopped = self.motor_off_cycles > 0 && self.status & ST_MOTOR_ON == 0;
@@ -1265,7 +1303,6 @@ impl Wd1770 {
         if self.head_track == 0 {
             self.status |= ST_TRACK0;
         }
-        self.intrq = true;
     }
 
     // -- Helpers --
@@ -1401,7 +1438,7 @@ impl Wd1770 {
             }
         }
         self.status = ST_MOTOR_ON | result;
-        self.pending = Pending::TypeI;
+        self.pending = Pending::Transferred;
         self.intrq = true;
     }
 
@@ -1436,7 +1473,7 @@ impl Wd1770 {
             }
         }
         self.status = ST_MOTOR_ON;
-        self.pending = Pending::TypeI;
+        self.pending = Pending::Transferred;
         self.intrq = true;
     }
 
@@ -1472,19 +1509,22 @@ impl Wd1770 {
             return;
         }
 
-        // Idle: synthesise the rotating INDEX pulse in the Type-I status. Only
-        // while no data transfer is in flight (the bit doubles as DRQ).
+        // Idle: synthesise the rotating INDEX pulse, but only in a Type I status.
+        // After a Type II or III command the bit is still DRQ.
         self.index_counter = self.index_counter.wrapping_add(1);
         if self.motor_off_cycles > 0 {
             if self.index_counter >= self.motor_off_cycles {
-                self.status &= !(ST_MOTOR_ON | ST_SPIN_UP);
+                self.status &= !ST_MOTOR_ON;
+                if self.pending == Pending::TypeI {
+                    self.status &= !ST_SPIN_UP;
+                }
             }
             if self.status & (ST_MOTOR_ON | ST_BUSY) == 0 {
                 self.status &= !ST_INDEX;
                 return;
             }
         }
-        if self.status & ST_BUSY == 0 && !self.drq {
+        if self.status & ST_BUSY == 0 && self.pending == Pending::TypeI {
             let turning = self.head_timing.is_none() || self.disks[self.drive].is_some();
             if turning && self.index_counter % INDEX_PERIOD < INDEX_WIDTH {
                 self.status |= ST_INDEX;
@@ -1560,6 +1600,10 @@ impl Wd1770 {
                 }
                 self.intrq = true;
             }
+            Pending::Transferred => {
+                self.status = ST_MOTOR_ON;
+                self.intrq = true;
+            }
             Pending::Read | Pending::Write => {
                 // Enter the data phase: keep BUSY and raise DRQ for the host.
                 self.status = ST_MOTOR_ON | ST_BUSY | ST_DRQ;
@@ -1574,12 +1618,12 @@ impl Wd1770 {
             Pending::RecordNotFound => {
                 self.status = ST_MOTOR_ON | ST_RECORD_NOT_FOUND | self.id_crc_status();
                 self.intrq = true;
-                self.pending = Pending::TypeI;
+                self.pending = Pending::Transferred;
             }
             Pending::WriteProtect => {
                 self.status = ST_MOTOR_ON | ST_WRITE_PROTECT;
                 self.intrq = true;
-                self.pending = Pending::TypeI;
+                self.pending = Pending::Transferred;
             }
         }
     }
