@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.11...emu198x-western-digital-wd1770-v0.1.12) - 2027-01-02
+
+### Fixed
+
+- keep the index pulse out of the status after a sector read
+
 ## [0.1.11](https://github.com/emu198x/western-digital-wd1770/compare/emu198x-western-digital-wd1770-v0.1.10...emu198x-western-digital-wd1770-v0.1.11) - 2027-01-02
 
 ### Added
