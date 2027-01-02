@@ -9,7 +9,8 @@ relatives, as a Rust crate you can use on its own.
 
 Part of [Emu198x](https://emu198x.github.io/), a family of cycle-accurate
 retro-computing emulators. The BBC Micro, the Acorn Electron Plus 3, the
-Atari ST, the Commodore 1571 and 1581 drives and the Tatung Einstein use it.
+Atari ST, the Commodore 1571 and 1581 drives, the MSX and the Tatung Einstein
+use it.
 
 ## What it models
 
@@ -29,7 +30,9 @@ software observes:
   Read Track is accepted but is not modelled; see Not modelled.
 - **Type IV:** Force Interrupt.
 - **Status register:** composed per command type, since the chip reuses the
-  same bits with different meanings for Type I and Type II or III.
+  same bits with different meanings for Type I and Type II or III. Those
+  meanings last until the next command, so the index pulse doesn't show after a
+  sector read.
 - **Pins:** `INTRQ` and `DRQ`.
 - **Motor off:** a host can have the motor stop, and Motor On clear, after a
   number of idle host cycles, with `set_motor_off_cycles`. The chip waits 9
@@ -51,8 +54,10 @@ The machine steps the chip once per host cycle. It owns no bus and makes no
 callbacks: the machine reads and drives its pins between ticks.
 
 The crate models one controller. The source does not say where the WD177x and
-WD179x parts differ, and I have not checked. Which part a behaviour belongs to
-is not settled; see Uncertainties.
+WD179x parts differ, and I have not checked every difference. Which part a
+behaviour belongs to is not settled; see Uncertainties. One thing I have checked
+is when the status bits change meaning: Western Digital's WD177X-00 and WD279X-02
+data sheets give the same rules.
 
 ## Using it
 
@@ -93,7 +98,7 @@ implementation, not a measurement of hardware.
 | Disks with recorded tracks ([`tests/recorded_tracks.rs`](https://github.com/emu198x/western-digital-wd1770/blob/main/crates/emu198x-western-digital-wd1770/tests/recorded_tracks.rs)) | What is compared, and the status bits: Western Digital WD177X-00 data sheet. MAME's `wd_fdc.cpp` agrees, except that it reads on past a data CRC error in a multi-sector read, where the data sheet ends the command |
 | Saved form of a flat disk | The layout version 0.1.9 saved |
 | Missing disk and missing sector | The tests name no source |
-| Force Interrupt, idle index pulse | The tests name no source |
+| What status bits 1, 2 and 5 mean after each type of command, and after Force Interrupt ([`tests/status_meanings.rs`](https://github.com/emu198x/western-digital-wd1770/blob/main/crates/emu198x-western-digital-wd1770/tests/status_meanings.rs)) | Western Digital WD177X-00 data sheet. MAME's `wd_fdc.cpp` and VICE's `wd1770.c` agree that the index pulse doesn't show after a data command |
 | Master reset, paced data transfer | The tests name no source |
 | Motor off when idle | Western Digital WD177X-00 data sheet |
 
