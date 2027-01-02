@@ -800,6 +800,25 @@ impl Wd1770 {
         }
     }
 
+    /// The active drive (0-3).
+    #[must_use]
+    pub fn drive(&self) -> usize {
+        self.drive
+    }
+
+    /// Put the head over `track` without a command, and without touching the
+    /// track register or the status.
+    ///
+    /// The controller keeps one head position for all its drives, so a head
+    /// seems to move with whichever drive is selected. Each real drive has its
+    /// own, which stays put while another drive steps, and software that
+    /// remembers each drive's track may not seek when it comes back to one. A
+    /// host with more than one drive can keep [`head_track`](Self::head_track)
+    /// for the drive it leaves, and give back the one for the drive it selects.
+    pub fn set_head_track(&mut self, track: u8) {
+        self.head_track = track;
+    }
+
     /// Select the active side (0 or 1). On the Einstein this is `$23` bit 4.
     pub fn set_side(&mut self, side: u8) {
         self.side = u8::from(side != 0);
@@ -2447,6 +2466,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A host that gives each drive its own head finds both where it left them.
+    #[test]
+    fn a_host_can_keep_a_head_for_each_drive() {
+        let mut fdc = Wd1770::default();
+        for drive in 0..2 {
+            // Every byte of a sector is its track number, plus 100 on drive 1.
+            let data = (0..40 * 512).map(|i| (i / 512 + 100 * drive) as u8);
+            fdc.insert_disk(drive, Disk::new(data.collect(), 40, 1, 1, 512));
+        }
+        let seek = |fdc: &mut Wd1770, track| {
+            fdc.write(3, track);
+            fdc.write(0, 0x10);
+            fdc.run(COMMAND_CYCLES);
+        };
+        seek(&mut fdc, 20);
+        let left_at = fdc.head_track();
+        fdc.set_drive(1);
+        fdc.set_head_track(0);
+        seek(&mut fdc, 5);
+        fdc.set_drive(0);
+        let status = fdc.peek_status();
+        fdc.set_head_track(left_at);
+        assert_eq!((fdc.drive(), fdc.head_track()), (0, 20));
+        assert_eq!((fdc.track_register(), fdc.peek_status()), (5, status));
+
+        fdc.write(0, 0x80);
+        fdc.run(COMMAND_CYCLES);
+        assert_eq!(fdc.read(3), 20, "the track drive 0 was left at");
     }
 
     /// The Tatung Einstein's ROM waits for an index pulse to tell a loaded
